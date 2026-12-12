@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 
@@ -58,13 +59,12 @@ import sys
 
 args = sys.argv[1:]
 digest = os.environ["IMAGE_ID"]
-if args[:1] == ["build"] or args[:2] in (["buildx", "build"], ["image", "build"]):
+if args[:1] == ["build"]:
     options = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     options.add_argument("-f", "--file")
     options.add_argument("-t", "--tag", action="append", default=[])
-    options.add_argument("--iidfile", type=Path)
     options.add_argument("context", type=Path)
-    build, _ = options.parse_known_args(args[args.index("build") + 1:])
+    build, _ = options.parse_known_args(args[1:])
     context = build.context.resolve()
     recipe = Path(build.file) if build.file else context / "Dockerfile"
     event = {"context": str(context), "file": str(recipe.resolve()), "tags": build.tag}
@@ -76,12 +76,7 @@ if args[:1] == ["build"] or args[:2] in (["buildx", "build"], ["image", "build"]
         sys.exit("Dockerfile is missing")
     if os.environ.get("REJECT_BUILD"):
         sys.exit("local build failed")
-    if build.iidfile:
-        build.iidfile.write_text(digest + "\n")
     print(f"#1 writing image {digest} done", file=sys.stderr)
-    print(f"Successfully built {digest}")
-elif "inspect" in args:
-    print(digest)
 else:
     sys.exit(f"Unexpected local docker command: {args!r}")
 """
@@ -160,9 +155,11 @@ class ImageCLI:
             else []
         )
 
-    def catalog(self):
+    def node_records(self):
         path = self.project / ".baton" / "images.json"
-        return json.loads(path.read_text()) if path.exists() else {}
+        records = json.loads(path.read_text()) if path.exists() else []
+        assert isinstance(records, list), records
+        return [record for record in records if record["node_name"] == NODE]
 
 
 @pytest.fixture
@@ -222,35 +219,59 @@ def test_unsupported_service_requires_a_dockerfile_before_build(cli, language):
     assert result.returncode != 0
     diagnostic = result.stderr + result.stdout
     assert "dockerfile" in diagnostic.lower(), diagnostic
-    assert NODE not in cli.catalog()
+    assert cli.node_records() == []
 
 
-# Ordinary services with no authored Dockerfile, including raw Python without
-# a dependency manifest. The module fixture is runnable as 'python -m app'.
+def launch_command(recipe):
+    """Read the final stage's ENTRYPOINT and CMD at the Docker process boundary."""
+    commands = {}
+    for instruction, value in re.findall(
+        r"^[ \t]*(FROM|ENTRYPOINT|CMD)[ \t]+(.+)$", recipe, re.MULTILINE | re.IGNORECASE
+    ):
+        if instruction.upper() == "FROM":
+            commands.clear()
+        else:
+            value = value.strip()
+            commands[instruction.upper()] = (
+                json.loads(value) if value.startswith("[") else shlex.split(value)
+            )
+    command = commands.get("ENTRYPOINT", []) + commands.get("CMD", [])
+    assert command, recipe
+    return command
+
+
+PYTHON_APP = {"app.py": "print('orders ready')\n"}
+PYTHON_MAIN = {"main.py": "print('orders ready')\n"}
+PYTHON_MODULE = {
+    "app/__main__.py": "from .handler import ready\nprint(ready)\n",
+    "app/handler.py": "ready = 'orders ready'\n",
+}
+
+
 @pytest.mark.parametrize(
     ("files", "runtime"),
     [
         pytest.param(
             {
-                "package.json": '{"scripts":{"start":"node server.js"}}',
-                "server.js": "console.log(42)",
+                "package.json": '{"name":"orders","main":"index.js","scripts":{"start":"node index.js"}}',
+                "index.js": "console.log('orders ready');",
             },
             "node",
             id="node-package",
         ),
         pytest.param(
-            {**LANGUAGES["python"], "orders.py": "print(42)"},
+            {**LANGUAGES["python"], **PYTHON_APP},
             "python",
             id="python-project",
         ),
         pytest.param(
-            {"requirements.txt": "", "orders.py": "print(42)"},
+            {"requirements.txt": "", **PYTHON_MAIN},
             "python",
             id="python-requirements",
         ),
-        pytest.param({"app.py": "print(42)"}, "python", id="raw-app"),
-        pytest.param({"main.py": "print(42)"}, "python", id="raw-main"),
-        pytest.param({"app/__main__.py": "print(42)"}, "python", id="raw-module"),
+        pytest.param(PYTHON_APP, "python", id="raw-app"),
+        pytest.param(PYTHON_MAIN, "python", id="raw-main"),
+        pytest.param(PYTHON_MODULE, "python", id="raw-module"),
     ],
 )
 def test_generates_a_recipe_for_supported_services(cli, files, runtime):
@@ -261,19 +282,37 @@ def test_generates_a_recipe_for_supported_services(cli, files, runtime):
     build = only_build(cli)
     assert Path(build["context"]) == cli.service.resolve()
     assert TAG in build["tags"]
-    # Check the runtime in executable recipe instructions, allowing the
-    # image version and command spelling to vary. Ignore documentation/labels.
-    instructions = re.findall(
-        r"^[ \t]*(?:FROM|RUN|CMD|ENTRYPOINT)[ \t]+(.+)$",
-        build["recipe"],
-        re.MULTILINE | re.IGNORECASE,
-    )
-    tools = (
-        r"\b(node(js)?|npm|yarn|pnpm)\b"
-        if runtime == "node"
-        else r"\b(python(3(\.\d+)?)?|pip3?)\b"
-    )
-    assert re.search(tools, "\n".join(instructions), re.IGNORECASE), build["recipe"]
+    executable, *args = launch_command(build["recipe"])
+    program = Path(executable).name
+    if runtime == "node":
+        # Both forms reach index.js according to this fixture's package.json.
+        if program == "npm":
+            assert args in (["start"], ["run", "start"]), args
+        else:
+            assert program in {"node", "nodejs"} and len(args) == 1, (program, args)
+            assert Path(args[0]) in {Path("index.js"), Path(".")}, args
+    else:
+        assert re.fullmatch(r"python(?:3(?:\.\d+)?)?", program), executable
+        entry = [arg for arg in args if arg not in {"-B", "-u", "-O", "-OO"}]
+        if entry[:1] == ["-m"]:
+            assert entry[1:] in (["app"], ["main"]), entry
+        else:
+            assert len(entry) == 1 and Path(entry[0]).as_posix() in files, entry
+        # Use the test interpreter for the selected Python launch. An incorrect
+        # script, unimportable module or direct launch of the package file fails.
+        launched = subprocess.run(
+            [sys.executable, "-S", *args],
+            cwd=cli.service,
+            env={
+                "HOME": cli.env["HOME"],
+                "PYTHONDONTWRITEBYTECODE": "1",
+            },
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert_success(launched)
+        assert launched.stdout.strip() == "orders ready"
 
 
 def test_success_is_listed_and_failed_rebuild_preserves_last_result(cli):
@@ -283,8 +322,9 @@ def test_success_is_listed_and_failed_rebuild_preserves_last_result(cli):
 
     assert_success(cli.build())
     build = only_build(cli)
-    saved = cli.catalog()[NODE]
-    assert saved["tag"] and saved["tag"] in build["tags"]
+    (saved,) = cli.node_records()
+    assert saved["tag"] == "baton-orders-api:latest"
+    assert saved["tag"] in build["tags"]
     assert saved["built_at"]
     assert saved["digest"] == DIGEST
     listed = cli.run("image", "list", "--dir", str(cli.project))
@@ -296,4 +336,4 @@ def test_success_is_listed_and_failed_rebuild_preserves_last_result(cli):
     (rejected,) = cli.builds()[1:]
     assert TAG in rejected["tags"]
     assert failed.returncode != 0
-    assert cli.catalog()[NODE] == saved
+    assert cli.node_records() == [saved]
