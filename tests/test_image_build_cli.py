@@ -1,0 +1,190 @@
+"""Independent checks of the public 'baton image build' contract.
+
+Docker is a recording executable on a private PATH. The observations are the
+inputs Baton actually delivers to a Docker process and the catalog Baton saves.
+These tests exercise recipe selection without pulling or executing any image.
+"""
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+
+NODE = "orders-api"
+TAG = "example.invalid/orders:acceptance"
+DIGEST = "sha256:" + "ab" * 32
+
+# A FROM scratch build needs no external image. COPY also gives the choice of
+# context a consequence: the payload exists only inside the service directory.
+OWNED_RECIPE = b'FROM scratch\nCOPY ["service payload.txt", "/payload.txt"]\n'
+
+LANGUAGES = {
+    "typescript": {
+        "package.json": '{"name":"orders","private":true}',
+        "index.ts": "export {};",
+    },
+    "python": {"pyproject.toml": '[project]\nname = "orders"\nversion = "1.0"\n'},
+    "php": {"composer.json": '{"name":"example/orders"}', "index.php": "<?php echo 1;"},
+    "ruby": {"Gemfile": 'gem "rails"\n', "config.ru": "run Rails.application\n"},
+    "rust": {
+        "Cargo.toml": '[package]\nname = "orders"\nversion = "0.1.0"\n',
+        "src/main.rs": "fn main() {}",
+    },
+    "go": {
+        "go.mod": "module example.invalid/orders\n",
+        "main.go": "package main\nfunc main() {}",
+    },
+}
+
+
+# Capture effective paths and recipe bytes while temporary build inputs exist.
+# The runner accepts any readable recipe, including the wrong language. Only
+# assertions on Baton's outputs decide whether a build used the correct one.
+DOCKER = r"""
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+digest = os.environ["IMAGE_ID"]
+if args[:1] == ["build"] or args[:2] in (["buildx", "build"], ["image", "build"]):
+    options = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    options.add_argument("-f", "--file")
+    options.add_argument("-t", "--tag", action="append", default=[])
+    options.add_argument("--iidfile", type=Path)
+    options.add_argument("--platform")
+    options.add_argument("--progress")
+    options.add_argument("--build-arg", action="append")
+    options.add_argument("context", type=Path)
+    build, _ = options.parse_known_args(args[args.index("build") + 1:])
+    context = build.context.resolve()
+    recipe = Path(build.file) if build.file else context / "Dockerfile"
+    event = {"context": str(context), "file": str(recipe.resolve()), "tags": build.tag}
+    if recipe.is_file():
+        event["recipe"] = recipe.read_bytes().decode()
+    with Path(os.environ["BUILD_LOG"]).open("a") as stream:
+        print(json.dumps(event), file=stream)
+    if "recipe" not in event:
+        sys.exit("Dockerfile is missing")
+    if build.iidfile:
+        build.iidfile.write_text(digest + "\n")
+    print(f"#1 writing image {digest} done", file=sys.stderr)
+    print(f"Successfully built {digest}")
+elif "inspect" in args:
+    print(digest)
+elif args in (["version"], ["--version"], ["info"]):
+    print("Docker version 27.0.0")
+else:
+    sys.exit(f"Unexpected local docker command: {args!r}")
+"""
+
+
+def write_files(directory, files):
+    for name, content in files.items():
+        path = directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+
+
+class ImageCLI:
+    def __init__(self, root):
+        self.project = root / "empty project"
+        self.service = root / "service source"
+        self.log = root / "build.jsonl"
+        home = root / "home"
+        commands = root / "bin"
+        for directory in (self.project, self.service, home, commands):
+            directory.mkdir()
+        docker = commands / "docker"
+        docker.write_text(f"#!{sys.executable}\n" + DOCKER)
+        docker.chmod(0o755)
+        self.env = {
+            "HOME": str(home),
+            "PATH": str(commands),
+            "BUILD_LOG": str(self.log),
+            "IMAGE_ID": DIGEST,
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        # Use the package selected by pytest (editable install or source tree)
+        # in the isolated child. Do not inherit developer startup/config paths.
+        package = importlib.util.find_spec("baton")
+        assert package and package.submodule_search_locations, (
+            "Baton must be importable in the test environment"
+        )
+        self.env["PYTHONPATH"] = os.pathsep.join(
+            str(Path(location).resolve().parent)
+            for location in package.submodule_search_locations
+        )
+
+    def run(self, *args):
+        return subprocess.run(
+            [
+                sys.executable,
+                "-P",
+                "-c",
+                "import sys; from baton.cli import main; sys.exit(main(sys.argv[1:]))",
+                *args,
+            ],
+            cwd=self.project.parent,
+            env=self.env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+
+    def build(self, tag=None):
+        flags = [
+            "--node",
+            NODE,
+            "--dir",
+            str(self.project),
+            "--path",
+            str(self.service),
+        ]
+        if tag is not None:
+            flags.extend(["--tag", tag])
+        return self.run("image", "build", *flags)
+
+    def builds(self):
+        return (
+            [json.loads(line) for line in self.log.read_text().splitlines()]
+            if self.log.exists()
+            else []
+        )
+
+    def catalog(self):
+        path = self.project / ".baton" / "images.json"
+        return json.loads(path.read_text()) if path.exists() else {}
+
+
+@pytest.fixture
+def cli(tmp_path):
+    return ImageCLI(tmp_path)
+
+
+def assert_success(result):
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_build_delivers_service_dockerfile_and_context(cli, language):
+    """A successful exit with a generated recipe or project-root context is wrong."""
+    write_files(cli.service, {**LANGUAGES[language], "service payload.txt": language})
+    dockerfile = cli.service / "Dockerfile"
+    dockerfile.write_bytes(OWNED_RECIPE)
+
+    assert_success(cli.build(TAG))
+
+    builds = cli.builds()
+    assert builds, "No Docker build reached the runner"
+    build = builds[-1]
+    assert Path(build["context"]) == cli.service
+    assert build["recipe"].encode() == OWNED_RECIPE
+    assert TAG in build["tags"]
