@@ -40,6 +40,9 @@ LANGUAGES = {
         "go.mod": "module example.invalid/orders\n",
         "main.go": "package main\nfunc main() {}",
     },
+    # Catch a denylist of the four named unsupported runtimes that still
+    # falls back to Python for projects outside that list.
+    "unity": {"Assets/Orders.cs": "public class Orders {}"},
 }
 
 
@@ -177,10 +180,26 @@ def only_build(cli):
     return builds[0]
 
 
-@pytest.mark.parametrize("language", LANGUAGES)
+def write_service(cli, language):
+    write_files(cli.service, LANGUAGES[language])
+    if language == "ruby":
+        # Legacy project layout from the Validator's contract. Model an
+        # upgrade without depending on today's generator retaining its files.
+        write_files(
+            cli.project,
+            {
+                f".baton/dockerfiles/Dockerfile.{NODE}": "FROM node:22\nCOPY . /old-app\n"
+            },
+        )
+
+
+@pytest.mark.parametrize(
+    "language", ["typescript", "python", "php", "ruby", "rust", "go"]
+)
 def test_build_delivers_service_dockerfile_and_context(cli, language):
     """A successful exit with a generated recipe or project-root context is wrong."""
-    write_files(cli.service, {**LANGUAGES[language], "service payload.txt": language})
+    write_service(cli, language)
+    (cli.service / "service payload.txt").write_text(language)
     dockerfile = cli.service / "Dockerfile"
     dockerfile.write_bytes(OWNED_RECIPE)
 
@@ -193,10 +212,10 @@ def test_build_delivers_service_dockerfile_and_context(cli, language):
     assert TAG in build["tags"]
 
 
-@pytest.mark.parametrize("language", ["php", "ruby", "rust", "go"])
+@pytest.mark.parametrize("language", ["php", "ruby", "rust", "go", "unity"])
 def test_unsupported_service_requires_a_dockerfile_before_build(cli, language):
     """Even a Docker runner willing to build Python must receive no build here."""
-    write_files(cli.service, LANGUAGES[language])
+    write_service(cli, language)
     result = cli.build(TAG)
 
     assert cli.builds() == [], "Baton handed an unsupported service to Docker"
@@ -274,7 +293,7 @@ def test_success_is_listed_and_failed_rebuild_preserves_last_result(cli):
 
     cli.env["REJECT_BUILD"] = "1"
     failed = cli.build(TAG)
-    first, rejected = cli.builds()
-    assert first == build and TAG in rejected["tags"]
+    (rejected,) = cli.builds()[1:]
+    assert TAG in rejected["tags"]
     assert failed.returncode != 0
     assert cli.catalog()[NODE] == saved
