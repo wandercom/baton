@@ -77,6 +77,7 @@ if args[:1] == ["build"]:
     if os.environ.get("REJECT_BUILD"):
         sys.exit("local build failed")
     print(f"#1 writing image {digest} done", file=sys.stderr)
+    print(f"Successfully built {digest}")
 else:
     sys.exit(f"Unexpected local docker command: {args!r}")
 """
