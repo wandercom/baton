@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -59,9 +60,6 @@ if args[:1] == ["build"] or args[:2] in (["buildx", "build"], ["image", "build"]
     options.add_argument("-f", "--file")
     options.add_argument("-t", "--tag", action="append", default=[])
     options.add_argument("--iidfile", type=Path)
-    options.add_argument("--platform")
-    options.add_argument("--progress")
-    options.add_argument("--build-arg", action="append")
     options.add_argument("context", type=Path)
     build, _ = options.parse_known_args(args[args.index("build") + 1:])
     context = build.context.resolve()
@@ -73,14 +71,14 @@ if args[:1] == ["build"] or args[:2] in (["buildx", "build"], ["image", "build"]
         print(json.dumps(event), file=stream)
     if "recipe" not in event:
         sys.exit("Dockerfile is missing")
+    if os.environ.get("REJECT_BUILD"):
+        sys.exit("local build failed")
     if build.iidfile:
         build.iidfile.write_text(digest + "\n")
     print(f"#1 writing image {digest} done", file=sys.stderr)
     print(f"Successfully built {digest}")
 elif "inspect" in args:
     print(digest)
-elif args in (["version"], ["--version"], ["info"]):
-    print("Docker version 27.0.0")
 else:
     sys.exit(f"Unexpected local docker command: {args!r}")
 """
@@ -173,6 +171,12 @@ def assert_success(result):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def only_build(cli):
+    builds = cli.builds()
+    assert len(builds) == 1, builds
+    return builds[0]
+
+
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_build_delivers_service_dockerfile_and_context(cli, language):
     """A successful exit with a generated recipe or project-root context is wrong."""
@@ -182,9 +186,95 @@ def test_build_delivers_service_dockerfile_and_context(cli, language):
 
     assert_success(cli.build(TAG))
 
-    builds = cli.builds()
-    assert builds, "No Docker build reached the runner"
-    build = builds[-1]
-    assert Path(build["context"]) == cli.service
+    build = only_build(cli)
+    assert Path(build["context"]) == cli.service.resolve()
+    assert Path(build["file"]) == dockerfile.resolve()
     assert build["recipe"].encode() == OWNED_RECIPE
     assert TAG in build["tags"]
+
+
+@pytest.mark.parametrize("language", ["php", "ruby", "rust", "go"])
+def test_unsupported_service_requires_a_dockerfile_before_build(cli, language):
+    """Even a Docker runner willing to build Python must receive no build here."""
+    write_files(cli.service, LANGUAGES[language])
+    result = cli.build(TAG)
+
+    assert cli.builds() == [], "Baton handed an unsupported service to Docker"
+    assert result.returncode != 0
+    diagnostic = result.stderr + result.stdout
+    assert "dockerfile" in diagnostic.lower(), diagnostic
+    assert NODE not in cli.catalog()
+
+
+# Ordinary services with no authored Dockerfile, including raw Python without
+# a dependency manifest. The module fixture is runnable as 'python -m app'.
+@pytest.mark.parametrize(
+    ("files", "runtime"),
+    [
+        pytest.param(
+            {
+                "package.json": '{"scripts":{"start":"node server.js"}}',
+                "server.js": "console.log(42)",
+            },
+            "node",
+            id="node-package",
+        ),
+        pytest.param(
+            {**LANGUAGES["python"], "orders.py": "print(42)"},
+            "python",
+            id="python-project",
+        ),
+        pytest.param(
+            {"requirements.txt": "", "orders.py": "print(42)"},
+            "python",
+            id="python-requirements",
+        ),
+        pytest.param({"app.py": "print(42)"}, "python", id="raw-app"),
+        pytest.param({"main.py": "print(42)"}, "python", id="raw-main"),
+        pytest.param({"app/__main__.py": "print(42)"}, "python", id="raw-module"),
+    ],
+)
+def test_generates_a_recipe_for_supported_services(cli, files, runtime):
+    """A refusal, a missing recipe, or a recipe for the other runtime loses compatibility."""
+    write_files(cli.service, files)
+    assert_success(cli.build(TAG))
+
+    build = only_build(cli)
+    assert Path(build["context"]) == cli.service.resolve()
+    assert TAG in build["tags"]
+    # Check the runtime in executable recipe instructions, allowing the
+    # image version and command spelling to vary. Ignore documentation/labels.
+    instructions = re.findall(
+        r"^[ \t]*(?:FROM|RUN|CMD|ENTRYPOINT)[ \t]+(.+)$",
+        build["recipe"],
+        re.MULTILINE | re.IGNORECASE,
+    )
+    tools = (
+        r"\b(node(js)?|npm|yarn|pnpm)\b"
+        if runtime == "node"
+        else r"\b(python(3(\.\d+)?)?|pip3?)\b"
+    )
+    assert re.search(tools, "\n".join(instructions), re.IGNORECASE), build["recipe"]
+
+
+def test_success_is_listed_and_failed_rebuild_preserves_last_result(cli):
+    """An untagged request must publish the actual tag; a failed rebuild cannot replace it."""
+    write_files(cli.service, {"service payload.txt": NODE})
+    (cli.service / "Dockerfile").write_bytes(OWNED_RECIPE)
+
+    assert_success(cli.build())
+    build = only_build(cli)
+    saved = cli.catalog()[NODE]
+    assert saved["tag"] and saved["tag"] in build["tags"]
+    assert saved["built_at"]
+    assert saved["digest"] == DIGEST
+    listed = cli.run("image", "list", "--dir", str(cli.project))
+    assert_success(listed)
+    assert NODE in listed.stdout and saved["tag"] in listed.stdout, listed.stdout
+
+    cli.env["REJECT_BUILD"] = "1"
+    failed = cli.build(TAG)
+    first, rejected = cli.builds()
+    assert first == build and TAG in rejected["tags"]
+    assert failed.returncode != 0
+    assert cli.catalog()[NODE] == saved
