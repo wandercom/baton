@@ -94,10 +94,18 @@ class ImageBuilder:
         if not tag:
             tag = f"{self._circuit_name}-{node_name}:latest"
 
-        # Generate Dockerfile if it doesn't exist
-        dockerfile_dir = ensure_baton_dir(self._project_dir) / "dockerfiles"
-        dockerfile_path = dockerfile_dir / f"Dockerfile.{node_name}"
-        if not dockerfile_path.exists():
+        dockerfile_path = d / "Dockerfile"
+        if not dockerfile_path.is_file():
+            # Only generate a recipe for layouts supported by our entry-point selection.
+            markers = (
+                "package.json", "pyproject.toml", "requirements.txt",
+                "app.py", "main.py", "app/__init__.py", "app/__main__.py",
+            )
+            if not any((d / marker).is_file() for marker in markers):
+                raise ValueError(
+                    f"Cannot build [{node_name}] from {d}: no supported Python or Node "
+                    f"entry point or manifest found. Add a Dockerfile at {dockerfile_path}."
+                )
             dockerfile_path = self.generate_dockerfile(node_name, d)
 
         proc = await asyncio.create_subprocess_exec(
