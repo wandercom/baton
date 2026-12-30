@@ -25,6 +25,7 @@ from baton.schemas import (
     NodeRole,
     NodeStatus,
     RoutingConfig,
+    RoutingStrategy,
     SecurityConfig,
     ServiceSlot,
     service_port_for,
@@ -197,20 +198,35 @@ class LifecycleManager:
             self._cert_manager = None
 
         # Detach before stopping processes so pending swaps cannot publish.
-        self._closing.update(self._adapters)
+        detached = self._adapters
+        self._closing.update(detached)
+        closing = list(self._closing.items())
         self._adapters = {}
-        await self._process_mgr.stop_all()
-
-        for name, control in self._controls.items():
-            await control.stop()
-        self._controls.clear()
-
-        for name, adapter in list(self._closing.items()):
+        try:
             try:
+                await self._process_mgr.stop_all()
+            except BaseException:
+                # Listeners are still intact. Restore only surviving backends
+                # in the new registry so earlier swaps remain invalidated.
+                if self._state:
+                    for name in detached:
+                        entry = self._state.adapters[name]
+                        if entry.service.is_mock or self._process_mgr.is_running(name):
+                            self._adapters[name] = self._closing.pop(name)
+                    self._save_membership()
+                raise
+
+            for control in self._controls.values():
+                await control.stop()
+            self._controls.clear()
+
+            for name, adapter in closing:
                 await adapter.drain(timeout=5.0)
                 await adapter.stop()
                 del self._closing[name]
-            finally:
+        finally:
+            # A swap may already have started draining any detached listener.
+            for _, adapter in closing:
                 adapter.resume()
 
         self._save_membership()
@@ -350,7 +366,7 @@ class LifecycleManager:
         if adapter.routing and adapter.routing.locked:
             raise RuntimeError(f"Cannot swap in '{node_name}': routing config is locked")
 
-        if adapter.routing:
+        if adapter.routing and adapter.routing.strategy != RoutingStrategy.SINGLE:
             raise RuntimeError(f"Cannot swap '{node_name}' while routing is configured")
 
         # Hold both ports through process exit, including after publication.
@@ -359,6 +375,8 @@ class LifecycleManager:
         committed = False
         temp_name = f"{node_name}__swap"
         try:
+            while temp_name in self._adapters or temp_name in self._process_mgr._processes:
+                temp_name += "_"
             committed = await self._swap(adapter, temp_name, service_port, command, env, validate)
         finally:
             try:
@@ -399,6 +417,7 @@ class LifecycleManager:
         self, adapter: Adapter, temp_name: str, service_port: int,
         command: str, env: dict[str, str] | None, validate: bool,
     ) -> bool:
+        registry = self._adapters
         node = adapter.node
         node_name = node.name
         env = dict(env or {})
@@ -412,7 +431,7 @@ class LifecycleManager:
         )
         await asyncio.sleep(0.5)
 
-        if self._adapters.get(node_name) is not adapter:
+        if self._adapters is not registry or registry.get(node_name) is not adapter:
             return False
 
         from baton.compat import service_reachable, validate_service_runtime
@@ -438,7 +457,7 @@ class LifecycleManager:
         if not probed and not await service_reachable("127.0.0.1", service_port):
             raise ValueError(f"Service unreachable at 127.0.0.1:{service_port}")
 
-        if self._adapters.get(node_name) is not adapter:
+        if self._adapters is not registry or registry.get(node_name) is not adapter:
             return False
         try:
             await adapter.drain(timeout=10.0)
@@ -446,10 +465,10 @@ class LifecycleManager:
             # Detachment transfers ownership of draining to down().
             if self._adapters.get(node_name) is adapter:
                 adapter.resume()
-        if self._adapters.get(node_name) is not adapter:
+        if self._adapters is not registry or registry.get(node_name) is not adapter:
             return False
 
-        if adapter.routing:
+        if adapter.routing and adapter.routing.strategy != RoutingStrategy.SINGLE:
             raise RuntimeError(f"Cannot swap '{node_name}' while routing is configured")
 
         # Publish without yielding. Until this point the old backend is intact.
@@ -458,6 +477,7 @@ class LifecycleManager:
             raise RuntimeError(f"Replacement for '{node_name}' exited before swap")
 
         replacement = AdapterState(
+            routing_config=adapter.routing.model_dump() if adapter.routing else None,
             node_name=node_name,
             status=NodeStatus.ACTIVE,
             service=ServiceSlot(
@@ -753,8 +773,7 @@ class LifecycleManager:
 
         node = adapter.node
 
-        # Stable already runs on this bounded service port from a previous slot.
-        port_stable = service_port_for(node.port)
+        port_stable = adapter.backend.port
 
         # Verify stable instance is running
         if not self._process_mgr.is_running(node_name) and not adapter.backend.is_configured:
@@ -769,7 +788,7 @@ class LifecycleManager:
                 self._process_mgr._processes[key_stable] = self._process_mgr._processes.pop(node_name)
 
         # Start canary instance
-        port_canary = service_port_for(node.port, instance=1)
+        port_canary = self._available_port(adapter)
         env = {
             "BATON_SERVICE_PORT": str(port_canary),
             "BATON_NODE_NAME": node_name,

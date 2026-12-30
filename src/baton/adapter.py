@@ -190,6 +190,8 @@ class Adapter:
     def resume(self) -> None:
         """Accept new connections again after a drain."""
         self._draining = False
+        # Wake any drain interrupted by teardown before resetting for reuse.
+        self._drain_event.set()
         self._drain_event.clear()
 
     def set_routing(self, config: RoutingConfig) -> None:

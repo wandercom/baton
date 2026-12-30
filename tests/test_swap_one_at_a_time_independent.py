@@ -12,12 +12,13 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from baton import compat
+from baton.adapter import BackendTarget
 from baton.cli import _cmd_status
 from baton.collapse import compute_mock_backends
 from baton.config import load_circuit, save_circuit
 from baton.lifecycle import LifecycleManager
 from baton.routing import ab_split
-from baton.schemas import CircuitSpec, CollapseLevel, NodeSpec, NodeStatus
+from baton.schemas import CircuitSpec, CollapseLevel, NodeSpec, NodeStatus, RoutingConfig
 from baton.state import load_state
 
 
@@ -96,10 +97,10 @@ def boot(project_dir, monkeypatch):
         assert writer.write.called
         assert writer.write.call_args_list[0].args[0].startswith(b"HTTP/1.1 200 ")
 
-    async def start(contract=False, wired=True, partial=False):
+    async def start(contract=False, wired=True, partial=False, mock_port=None, sibling="c"):
         nodes = [NodeSpec(name="b", port=17001, contract="api.yaml" if contract else "")]
         if partial:
-            nodes.append(NodeSpec(name="c", port=17002))
+            nodes.append(NodeSpec(name=sibling, port=17002))
         if contract:
             (project_dir / "api.yaml").write_text("paths: {/: {get: {}}}\n")
         circuit = CircuitSpec(name="test", nodes=nodes)
@@ -107,6 +108,8 @@ def boot(project_dir, monkeypatch):
         await manager.up(mock=True)
         if wired:
             target = compute_mock_backends(circuit, live_nodes=set())["b"]
+            if mock_port is not None:
+                target = BackendTarget(host=target.host, port=mock_port)
             endpoints[None] = (target.host, target.port)
             manager.adapters["b"].set_backend(target)
         return manager, get, launches
@@ -558,3 +561,102 @@ async def test_launcher_reserves_port_until_exit(boot):
     await processes.start("second", "v2", env=env)
     assert processes.is_running("second")
     await manager.down()
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+@_run
+async def test_down_during_held_request(boot, monkeypatch, cancel):
+    manager, get, _ = await boot(partial=True, mock_port=39001)
+    await manager.slot("c", "v1")
+    adapter = manager.adapters["b"]
+    process = manager._process_mgr.processes["c"].process
+    entered, release = asyncio.Event(), asyncio.Event()
+    draining, stopping, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    connect, drain, exited = asyncio.open_connection, adapter.drain, process.wait.side_effect
+
+    async def hold(host, port):
+        connection = await connect(host, port)
+        entered.set()
+        await release.wait()
+        return connection
+
+    async def notify(timeout):
+        draining.set()
+        await drain(timeout=timeout)
+
+    async def wait():
+        stopping.set()
+        try:
+            await finish.wait()
+        finally:
+            await exited()
+        return 0
+
+    process.wait.side_effect = wait
+    monkeypatch.setattr(adapter, "drain", notify)
+    async with asyncio.timeout(6):
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "open_connection", hold)
+            request = asyncio.create_task(get())
+            await entered.wait()
+        async with _paused_swap(manager, draining, release) as swap:
+            assert adapter._draining
+            down = asyncio.create_task(manager.down())
+            await stopping.wait()
+            if cancel:
+                down.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await down
+            else:
+                finish.set()
+            release.set()
+            await request
+        assert swap.result() is None
+        if cancel:
+            assert not adapter._draining
+            await get()
+            await get()
+            assert load_state(manager.project_dir).live_nodes == []
+            await manager.swap("b", "v3")
+            await _live(manager, get, "v3", CollapseLevel.PARTIAL)
+        else:
+            await down
+            assert not manager.adapters
+            assert not adapter._draining
+
+
+@_run
+async def test_swap_with_single_routing(boot):
+    manager, get, _ = await boot()
+    routing = RoutingConfig()
+    manager.set_routing("b", routing)
+    await manager.swap("b", "v2")
+    await _live(manager, get)
+    assert manager.adapters["b"].routing == routing
+    assert load_state(manager.project_dir).adapters["b"].routing_config == routing.model_dump()
+
+
+@_run
+async def test_swap_preserves_named_sibling(boot, monkeypatch):
+    manager, _, _ = await boot(partial=True, sibling="b__swap")
+    await manager.slot("b__swap", "v1")
+    pid = manager._process_mgr.get_pid("b__swap")
+    monkeypatch.setattr(compat, "service_reachable", AsyncMock(return_value=True))
+    await manager.swap("b", "v2")
+    assert manager._process_mgr.is_running("b__swap")
+    assert manager._process_mgr.get_pid("b__swap") == pid
+    state = load_state(manager.project_dir)
+    assert state.adapters["b__swap"].service.pid == pid
+    assert set(state.live_nodes) == {"b", "b__swap"}
+
+
+@_run
+async def test_canary_after_swap(boot):
+    manager, _, _ = await boot()
+    await manager.swap("b", "v2")
+    adapter = manager.adapters["b"]
+    await manager.start_canary("b", "v3")
+    stable, candidate = adapter.routing.targets
+    assert stable.port == adapter.backend.port
+    assert candidate.port != stable.port
+    assert manager._process_mgr.is_running("b__canary")
