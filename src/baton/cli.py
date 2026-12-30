@@ -2013,7 +2013,9 @@ async def _cmd_apply(args: argparse.Namespace) -> int:
         print(f"Note: TLS mode is '{config.security.tls.mode}'", file=sys.stderr)
 
     mgr = LifecycleManager(project_dir)
-    state = await mgr.apply(config, adapter_host=args.adapter_host, mock_host=args.mock_host)
+    state = await mgr.apply(
+        config, adapter_host=args.adapter_host, mock_host=args.mock_host, defer_ready=True,
+    )
 
     if config.deploy.provider == "local" and state.adapters and not mgr.adapters:
         print("No changes needed. Circuit is already converged.")
@@ -2038,6 +2040,9 @@ async def _cmd_apply(args: argparse.Namespace) -> int:
                 adapter.set_backend(target)
                 if state.adapters.get(node_name):
                     state.adapters[node_name].status = NodeStatus.ACTIVE
+
+    if config.deploy.provider == "local":
+        mgr.mark_ready()
 
     print(f"Circuit '{config.name}' applied ({len(state.adapters)} nodes)")
 

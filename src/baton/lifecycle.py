@@ -79,6 +79,7 @@ class LifecycleManager:
     def __init__(self, project_dir: str | Path):
         self.project_dir = Path(project_dir)
         self._adapters: dict[str, Adapter] = {}
+        self._pending_runtime_digest = ""
         self._controls: dict[str, AdapterControlServer] = {}
         self._process_mgr = ProcessManager()
         self._circuit: CircuitSpec | None = None
@@ -729,6 +730,7 @@ class LifecycleManager:
 
     async def apply(
         self, config: CircuitConfig, adapter_host: str = "127.0.0.1", mock_host: str = "127.0.0.1",
+        *, defer_ready: bool = False,
     ) -> CircuitState:
         """Converge running state to match the declarative CircuitConfig.
 
@@ -933,7 +935,10 @@ class LifecycleManager:
 
         # Apply routing from config
         if actions and actions[0][0] == "boot":
-            self._state.runtime_digest = runtime_digest
+            if defer_ready:
+                self._pending_runtime_digest = runtime_digest
+            else:
+                self._state.runtime_digest = runtime_digest
             for node_name, routing_config in config.routing.items():
                 adapter = self._adapters.get(node_name)
                 if adapter:
@@ -950,6 +955,13 @@ class LifecycleManager:
             save_state(self._state, self.project_dir)
 
         return self._state
+
+    def mark_ready(self) -> None:
+        """Allow fresh applies to reuse this boot once mock backends are wired."""
+        if self._state and self._pending_runtime_digest:
+            self._state.runtime_digest = self._pending_runtime_digest
+            save_state(self._state, self.project_dir)
+            self._pending_runtime_digest = ""
 
     def _compute_collapse_level(self) -> CollapseLevel:
         if not self._state or not self._circuit:

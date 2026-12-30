@@ -305,3 +305,42 @@ def test_interrupted_in_place_write_preserves_yaml(project_dir, capsys):
     with patch.object(yaml, "dump", interrupt):
         _command(project_dir, capsys, "export", "--output", str(path), expected=130)
     assert path.read_bytes() == before
+
+
+def test_interrupted_mock_start_requires_retry(project_dir, capsys):
+    (project_dir / CONFIG_FILENAME).write_text("nodes: [{name: n, port: 8001}]\n")
+    args = ["apply", "--dir", str(project_dir)]
+    starts = []
+    overlapping = []
+
+    async def interrupt(self, host):
+        starts.append(host)
+        if len(starts) == 1:
+            _export(project_dir, capsys, "in_place")
+            overlapping.append(cli.main(args))
+        raise KeyboardInterrupt
+
+    with patch("baton.mock.MockServer.start", interrupt):
+        initial = cli.main(args)
+        retry = cli.main(args)
+    assert (initial, overlapping, retry) == (130, [130], 130)
+    assert len(starts) == 3
+
+
+def test_completed_mock_start_allows_reuse(project_dir, capsys):
+    (project_dir / CONFIG_FILENAME).write_text("nodes: [{name: n, port: 8001}]\n")
+
+    async def reapply():
+        _export(project_dir, capsys, "in_place")
+        assert "No changes needed" in _command(project_dir, capsys, "apply")
+
+    with (
+        patch("baton.mock.MockServer.start") as start,
+        patch("baton.mock.MockServer.stop"),
+        patch.object(LifecycleManager, "down"),
+        patch.object(cli.asyncio, "get_running_loop"),
+        patch.object(cli.asyncio.Event, "wait", side_effect=reapply) as wait,
+    ):
+        _command(project_dir, capsys, "apply")
+        wait.assert_awaited_once()
+        start.assert_awaited_once()
