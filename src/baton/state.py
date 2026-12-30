@@ -54,10 +54,21 @@ def load_state(project_dir: str | Path) -> CircuitState | None:
 
 def save_circuit_spec(circuit: CircuitSpec, project_dir: str | Path) -> None:
     """Save the running CircuitSpec to .baton/circuit.json for dry-run comparison."""
-    d = ensure_baton_dir(project_dir)
-    path = d / CIRCUIT_FILE
-    with open(path, "w") as f:
-        json.dump(circuit.model_dump(), f, indent=2)
+    path = ensure_baton_dir(project_dir) / CIRCUIT_FILE
+    if path.is_symlink():
+        path = path.resolve()
+
+    # Stage beside the target without expanding long relative paths or folding "..".
+    # One dot and 11 URL-safe characters fit in the same space as circuit.json.
+    temp_path = path.with_name(f".{secrets.token_urlsafe(8)}")
+    fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(circuit.model_dump(), f, indent=2)
+        temp_path.replace(path)
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
 
 
 def load_circuit_spec(project_dir: str | Path) -> CircuitSpec | None:
