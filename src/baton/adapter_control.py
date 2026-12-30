@@ -260,13 +260,20 @@ class AdapterControlServer:
         except (json.JSONDecodeError, ValueError):
             return 400, json.dumps({"error": "invalid JSON"})
 
-        host = data.get("host")
-        port = data.get("port")
+        if data.get("restore_mock") is True:
+            mock = self._adapter.mock_backend
+            if mock is None:
+                return 409, json.dumps({"error": "No running mock for this node"})
+            host, port = mock.host, mock.port
+        else:
+            host = data.get("host")
+            port = data.get("port")
         if not isinstance(host, str) or not host:
             return 400, json.dumps({"error": "host (non-empty str) required"})
         if not isinstance(port, int) or port <= 0 or port > 65535:
             return 400, json.dumps({"error": "port (1..65535) required"})
 
+        previous = self._adapter.backend
         try:
             self._adapter.set_backend(BackendTarget(host=host, port=port))
         except RuntimeError as e:
@@ -276,6 +283,7 @@ class AdapterControlServer:
         return 200, json.dumps({
             "node": self._adapter.node.name,
             "backend": {"host": backend.host, "port": backend.port},
+            "previous": {"host": previous.host, "port": previous.port} if previous.is_configured else None,
         })
 
     def _handle_set_routing(self, request_body: bytes) -> tuple[int, str]:

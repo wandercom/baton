@@ -354,6 +354,7 @@ class MockServer:
     async def stop(self) -> None:
         for s in self._servers:
             s.close()
+        for s in self._servers:
             await s.wait_closed()
         self._servers.clear()
 

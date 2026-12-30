@@ -27,21 +27,15 @@ def build_mock_server(
     - If it has a contract, load routes from the spec
     - Otherwise, add default health/status routes
 
-    The MockServer listens on each mocked node's port directly,
-    so adapters for mocked nodes should point to localhost:<node_port+20000>.
-    We actually use the service port convention (port + 20000) so the
-    adapter can still sit in front.
+    Use the same per-circuit port allocation as the adapters.
     """
     mock = MockServer()
-
-    # Egress nodes are always mocked regardless of live_nodes
-    effective_live = live_nodes - {n.name for n in circuit.egress_nodes}
-
+    backends = compute_mock_backends(circuit, live_nodes)
     for node in circuit.nodes:
-        if node.name in effective_live:
+        if node.name not in backends:
             continue
 
-        service_port = service_port_for(node.port)
+        service_port = backends[node.name].port
 
         if node.contract:
             spec_path = str(Path(project_dir) / node.contract)
@@ -74,13 +68,28 @@ def compute_mock_backends(
     # Egress nodes are always mocked regardless of live_nodes
     effective_live = live_nodes - {n.name for n in circuit.egress_nodes}
 
+    return {
+        name: target
+        for name, target in compute_collapse_backends(circuit, effective_live).items()
+        if name not in effective_live
+    }
+
+
+def compute_collapse_backends(
+    circuit: CircuitSpec,
+    live_nodes: set[str],
+) -> dict[str, BackendTarget]:
+    """Give live services first choice of ports, independent of declaration order."""
+    used = {port for node in circuit.nodes for port in (node.port, node.management_port)}
     backends: dict[str, BackendTarget] = {}
-    for node in circuit.nodes:
-        if node.name in effective_live:
-            continue
-
+    for node in sorted(circuit.nodes, key=lambda n: (n.name not in live_nodes, n.port)):
+        instance = 0
         service_port = service_port_for(node.port)
+        while service_port in used:
+            instance += 1
+            service_port = service_port_for(node.port, instance)
 
+        used.add(service_port)
         backends[node.name] = BackendTarget(host="127.0.0.1", port=service_port)
 
     return backends

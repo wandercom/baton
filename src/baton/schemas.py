@@ -391,6 +391,15 @@ class ServiceSlot(BaseModel):
     started_at: str = ""
 
 
+class DisplacedBackend(BaseModel):
+    """A backend to resume when an attached service exits."""
+
+    host: str
+    port: int
+    service: ServiceSlot
+    status: NodeStatus
+
+
 class AdapterState(BaseModel):
     """Runtime state of a single adapter."""
 
@@ -398,6 +407,8 @@ class AdapterState(BaseModel):
     status: NodeStatus = NodeStatus.IDLE
     adapter_pid: int = 0
     service: ServiceSlot = Field(default_factory=ServiceSlot)
+    displaced: list[DisplacedBackend] = Field(default_factory=list)
+    collapse_managed: bool = False
     last_health_check: str = ""
     last_health_verdict: HealthVerdict = HealthVerdict.UNKNOWN
     consecutive_failures: int = 0

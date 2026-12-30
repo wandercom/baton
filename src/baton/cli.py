@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import inspect
+import json
 import logging
 import os
 import signal
@@ -522,6 +523,7 @@ async def _cmd_up(args: argparse.Namespace) -> int:
             adapter = mgr.adapters.get(node_name)
             if adapter:
                 adapter.set_backend(target)
+                adapter.mock_backend = target
                 if state.adapters.get(node_name):
                     state.adapters[node_name].status = NodeStatus.ACTIVE
 
@@ -639,6 +641,7 @@ async def _cmd_slot(args: argparse.Namespace) -> int:
             adapter = mgr.adapters.get(node_name)
             if adapter:
                 adapter.set_backend(target)
+                adapter.mock_backend = target
                 if state.adapters.get(node_name):
                     state.adapters[node_name].status = NodeStatus.ACTIVE
 
@@ -765,7 +768,17 @@ def _mark_node_mocked(state, circuit, node, *, faulted: bool = False) -> None:
     adapter_state = state.adapters.get(node.name, AdapterState(node_name=node.name))
     adapter_state.status = NodeStatus.FAULTED if faulted else NodeStatus.LISTENING
     adapter_state.service = ServiceSlot()
+    adapter_state.displaced.clear()
     state.adapters[node.name] = adapter_state
+
+
+def _mock_payload(circuit, node) -> dict:
+    """Let the owner resolve contested ports, keeping simple requests compatible."""
+    preferred = [service_port_for(n.port) for n in circuit.nodes]
+    reserved = {p for n in circuit.nodes for p in (n.port, n.management_port)}
+    if len(set(preferred)) != len(preferred) or reserved.intersection(preferred):
+        return {"restore_mock": True}
+    return {"host": "127.0.0.1", "port": service_port_for(node.port)}
 
 
 async def _cmd_slot_attach(args: argparse.Namespace, state) -> int:
@@ -777,9 +790,8 @@ async def _cmd_slot_attach(args: argparse.Namespace, state) -> int:
       2. POST /backend on the adapter's control port to point it at the service.
       3. Block until Ctrl+C, then restore the original backend and stop the service.
     """
-    from baton.collapse import compute_mock_backends
     from baton.process import ProcessManager
-    from baton.schemas import NodeRole
+    from baton.schemas import DisplacedBackend, NodeRole
     from baton.service_log import ServiceLogCollector
 
     circuit = load_circuit(args.dir)
@@ -853,9 +865,20 @@ async def _cmd_slot_attach(args: argparse.Namespace, state) -> int:
         return 1
     print(f"Slotted service into '{node.name}' (pid={info.pid})")
 
+    state = load_state(args.dir) or state
+    try:
+        previous = json.loads(body).get("previous")
+    except (ValueError, AttributeError):
+        previous = None
+
     if node.name not in state.live_nodes:
         state.live_nodes = list(state.live_nodes) + [node.name]
     adapter_state = state.adapters.get(node.name, AdapterState(node_name=node.name))
+    if previous:
+        adapter_state.displaced.append(DisplacedBackend(
+            host=previous["host"], port=previous["port"],
+            service=adapter_state.service, status=adapter_state.status,
+        ))
     adapter_state.status = NodeStatus.ACTIVE
     adapter_state.service = ServiceSlot(command=args.service_cmd, is_mock=False, pid=info.pid)
     state.adapters[node.name] = adapter_state
@@ -881,37 +904,45 @@ async def _cmd_slot_attach(args: argparse.Namespace, state) -> int:
     except asyncio.CancelledError:
         pass
     finally:
-        # Restore the mock backend for this node so the owning process keeps serving.
-        mock_backends = compute_mock_backends(circuit, live_nodes=set())
-        restore = mock_backends.get(node.name)
-        restore_ok = restore is not None
-        if restore is None:
-            print(
-                f"Warning: no mock backend available to restore for '{node.name}'",
-                file=sys.stderr,
-            )
+        state = load_state(args.dir) or state
+        adapter_state = state.adapters[node.name]
+        if adapter_state.service.pid != info.pid:
+            # A newer attachment owns the route. Remove only our suspended service.
+            adapter_state.displaced = [
+                entry for entry in adapter_state.displaced if entry.service.pid != info.pid
+            ]
         else:
+            previous = adapter_state.displaced.pop() if adapter_state.displaced else None
+            # Older control servers do not return the displaced target.
+            restore = (
+                {"host": previous.host, "port": previous.port}
+                if previous else _mock_payload(circuit, node)
+            )
             try:
                 status, body = await _control_post(
                     node.host, node.management_port, "/backend",
-                    {"host": restore.host, "port": restore.port},
+                    restore,
                 )
                 if status != 200:
                     restore_ok = False
                     print(
-                        f"Warning: failed to restore mock backend for '{node.name}': "
+                        f"Warning: failed to restore backend for '{node.name}': "
                         f"control returned {status}: {body}",
                         file=sys.stderr,
                     )
             except Exception as e:
                 restore_ok = False
                 print(
-                    f"Warning: failed to restore mock backend for '{node.name}': {e}",
+                    f"Warning: failed to restore backend for '{node.name}': {e}",
                     file=sys.stderr,
                 )
-        await pm.stop(node.name)
-        _mark_node_mocked(state, circuit, node, faulted=not restore_ok)
+            if not restore_ok or not previous or previous.service.is_mock:
+                _mark_node_mocked(state, circuit, node, faulted=not restore_ok)
+            if restore_ok and previous:
+                adapter_state.service = previous.service
+                adapter_state.status = previous.status
         save_state(state, args.dir)
+        await pm.stop(node.name)
         if restore_ok:
             print(f"Detached from '{node.name}'")
         else:
@@ -982,14 +1013,14 @@ async def _cmd_unslot(args: argparse.Namespace) -> int:
         print(f"Error: node '{args.node}' not found in circuit", file=sys.stderr)
         return 1
 
-    mock_port = service_port_for(node.port)
+    payload = _mock_payload(circuit, node)
 
     if getattr(args, "remote", None):
         remote_host, mgmt_port = _parse_remote(args.remote, node)
         try:
             status, body = await _control_post(
                 remote_host, mgmt_port, "/backend",
-                {"host": "127.0.0.1", "port": mock_port},
+                payload,
             )
         except OSError as e:
             print(f"Error: could not reach adapter at {remote_host}:{mgmt_port}: {e}", file=sys.stderr)
@@ -997,17 +1028,20 @@ async def _cmd_unslot(args: argparse.Namespace) -> int:
         if status != 200:
             print(f"Error: remote /backend returned {status}: {body}", file=sys.stderr)
             return 1
-        print(f"Unslotted '{node.name}' -> mock on 127.0.0.1:{mock_port} via {remote_host}:{mgmt_port}")
+        print(f"Unslotted '{node.name}' -> mock via {remote_host}:{mgmt_port}")
         return 0
 
     existing = load_state(args.dir)
     if existing is None or not _owner_alive(existing):
         print("Error: no running circuit found; use --remote to target a remote instance", file=sys.stderr)
         return 1
+    adapter = existing.adapters.get(node.name)
+    if adapter and adapter.collapse_managed:
+        payload = {"restore_mock": True}
     try:
         status, body = await _control_post(
             node.host, node.management_port, "/backend",
-            {"host": "127.0.0.1", "port": mock_port},
+            payload,
         )
     except OSError as e:
         print(f"Error: could not reach adapter at {node.host}:{node.management_port}: {e}", file=sys.stderr)
@@ -1017,7 +1051,7 @@ async def _cmd_unslot(args: argparse.Namespace) -> int:
         return 1
     _mark_node_mocked(existing, circuit, node)
     save_state(existing, args.dir)
-    print(f"Unslotted '{node.name}' -> mock on 127.0.0.1:{mock_port}")
+    print(f"Unslotted '{node.name}' -> mock")
     return 0
 
 
@@ -1032,7 +1066,7 @@ async def _cmd_swap(args: argparse.Namespace) -> int:
 
 
 async def _cmd_collapse(args: argparse.Namespace) -> int:
-    from baton.collapse import build_mock_server, compute_mock_backends
+    from baton.collapse import build_mock_server, compute_collapse_backends
     from baton.lifecycle import LifecycleManager
 
     live = set(args.live.split(",")) if args.live else set()
@@ -1057,34 +1091,27 @@ async def _cmd_collapse(args: argparse.Namespace) -> int:
         await mgr.down()
         return 1
 
-    # Build mock server for non-live nodes
-    mock_server = build_mock_server(circuit, live_nodes=live, project_dir=args.dir)
-    backends = compute_mock_backends(circuit, live_nodes=live)
-
-    await mock_server.start(host=args.mock_host)
-    for node_name, target in backends.items():
-        adapter = mgr.adapters.get(node_name)
-        if adapter:
-            adapter.set_backend(target)
-            if state.adapters.get(node_name):
-                state.adapters[node_name].status = NodeStatus.ACTIVE
-
-    # Update collapse level
-    if live:
-        state.collapse_level = "partial"
-    else:
-        state.collapse_level = "full_mock"
-    state.live_nodes = list(live)
-
-    mocked = node_names - live
-    print(f"Circuit '{state.circuit_name}' collapsed ({len(live)} live, {len(mocked)} mocked)")
-    for name in sorted(live):
-        print(f"  {name}: live")
-    for name in sorted(mocked):
-        print(f"  {name}: mocked")
-
-    print("\nPress Ctrl+C to stop")
+    mock_server = None
     try:
+        mock_server = build_mock_server(circuit, live_nodes=live, project_dir=args.dir)
+        backends = compute_collapse_backends(circuit, live_nodes=live)
+
+        await mock_server.start(host=args.mock_host)
+        try:
+            if mgr.adapters:
+                await mgr.configure_collapse(live, backends)
+        except ConnectionError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
+
+        mocked = node_names - live
+        print(f"Circuit '{state.circuit_name}' collapsed ({len(live)} live, {len(mocked)} mocked)")
+        for name in sorted(live):
+            print(f"  {name}: live")
+        for name in sorted(mocked):
+            print(f"  {name}: mocked")
+
+        print("\nPress Ctrl+C to stop")
         stop_event = asyncio.Event()
         loop = asyncio.get_event_loop()
         loop.add_signal_handler(signal.SIGINT, stop_event.set)
@@ -1093,8 +1120,13 @@ async def _cmd_collapse(args: argparse.Namespace) -> int:
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
-        await mock_server.stop()
-        await mgr.down()
+        try:
+            if mock_server is not None:
+                await mock_server.stop()
+        except asyncio.CancelledError:
+            pass
+        finally:
+            await mgr.down()
         print("Circuit is down")
 
     return 0
@@ -2028,6 +2060,7 @@ async def _cmd_apply(args: argparse.Namespace) -> int:
             adapter = mgr._adapters.get(node_name)
             if adapter:
                 adapter.set_backend(target)
+                adapter.mock_backend = target
                 if state.adapters.get(node_name):
                     state.adapters[node_name].status = NodeStatus.ACTIVE
 
