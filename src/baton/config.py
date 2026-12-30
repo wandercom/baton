@@ -643,7 +643,8 @@ def _serialize_observability(obs: ObservabilityConfig) -> dict:
     if obs.otlp_endpoints is not None:
         # Only serialize if not just the synthesized default
         is_default = (
-            len(obs.otlp_endpoints) == 1
+            obs.otlp_enabled
+            and len(obs.otlp_endpoints) == 1
             and obs.otlp_endpoints[0].name == "default"
             and obs.otlp_endpoints[0].endpoint == "localhost:4317"
             and obs.otlp_endpoints[0].protocol == "grpc"
@@ -663,7 +664,7 @@ def _serialize_observability(obs: ObservabilityConfig) -> dict:
 
 def _serialize_node_telemetry(tel: NodeTelemetryConfig) -> dict:
     """Serialize NodeTelemetryConfig."""
-    d: dict = {}
+    d: dict = {"classes": []}
     if tel.classes:
         classes = []
         for c in tel.classes:

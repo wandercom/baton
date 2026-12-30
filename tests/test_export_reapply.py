@@ -344,3 +344,54 @@ def test_completed_mock_start_allows_reuse(project_dir, capsys):
         _command(project_dir, capsys, "apply")
         wait.assert_awaited_once()
         start.assert_awaited_once()
+
+
+@pytest.mark.parametrize("setting", ["disabled", "enabled", "empty_classes"])
+def test_export_preserves_explicit_defaults(project_dir, capsys, setting):
+    node = {"name": "n", "port": 8001}
+    data = {"nodes": [node]}
+    if setting == "empty_classes":
+        node["telemetry"] = {"classes": []}
+    else:
+        data["observability"] = {
+            "otlp_enabled": setting == "enabled",
+            "otlp_endpoints": [{"endpoint": "localhost:4317"}],
+        }
+    (project_dir / CONFIG_FILENAME).write_text(yaml.safe_dump(data))
+    config = load_circuit_config(project_dir)
+    _run_now(LifecycleManager(project_dir).apply(config))
+    _export(project_dir, capsys, "in_place")
+    assert load_circuit_config(project_dir) == config
+    assert "No changes needed" in _command(project_dir, capsys, "apply", "--dry-run")
+    with patch.object(lifecycle.Adapter, "start") as start:
+        assert "No changes needed" in _command(project_dir, capsys, "apply")
+        start.assert_not_called()
+
+
+def test_interrupted_mock_start_preserves_project(project_dir, capsys):
+    _start(project_dir, 6)
+    (project_dir / CONFIG_FILENAME).write_text("nodes: [{name: m, port: 8002}]\n")
+    before = {p: p.read_bytes() for p in project_dir.rglob("*") if p.is_file()}
+    with patch("baton.mock.MockServer.start", side_effect=KeyboardInterrupt):
+        _command(project_dir, capsys, "apply", expected=130)
+    for path, content in before.items():
+        assert path.read_bytes() == content
+
+
+def test_teardown_requires_boot(project_dir, capsys):
+    manager, _ = _start(project_dir, 0)
+    assert "No changes needed" in _command(project_dir, capsys, "apply", "--dry-run")
+
+    async def stopping():
+        assert "BOOT" in _command(project_dir, capsys, "apply", "--dry-run")
+        fresh = LifecycleManager(project_dir)
+        await fresh.apply(load_circuit_config(project_dir))
+        assert "n" in fresh.adapters
+
+    with (
+        patch.object(lifecycle.AdapterControlServer, "stop"),
+        patch.object(lifecycle.Adapter, "drain"),
+        patch.object(lifecycle.Adapter, "stop", side_effect=stopping) as stop,
+    ):
+        _run_now(manager.down())
+        stop.assert_awaited_once()

@@ -2058,6 +2058,7 @@ async def _cmd_apply(args: argparse.Namespace) -> int:
         except asyncio.CancelledError:
             pass
         finally:
+            mgr.mark_stopping()
             if mock_server:
                 await mock_server.stop()
             await mgr.down()

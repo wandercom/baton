@@ -155,8 +155,15 @@ class LifecycleManager:
         logger.info(f"Circuit '{self._circuit.name}' is up with {len(self._adapters)} nodes")
         return self._state
 
+    def mark_stopping(self) -> None:
+        """Prevent reuse while mock backends and adapters are shutting down."""
+        if self._state and self._state.runtime_digest:
+            self._state.runtime_digest = ""
+            save_state(self._state, self.project_dir)
+
     async def down(self) -> None:
         """Tear down the circuit: stop all adapters and processes."""
+        self.mark_stopping()
         # Stop audit sidecar
         if self._audit_sidecar:
             await self._audit_sidecar.stop()
@@ -808,7 +815,8 @@ class LifecycleManager:
                         node_name=node.name,
                         status=NodeStatus.LISTENING,
                     )
-                save_state(self._state, self.project_dir)
+                if not defer_ready:
+                    save_state(self._state, self.project_dir)
                 logger.info(f"Circuit '{desired_spec.name}' booted with {len(self._adapters)} nodes")
 
                 # Wire taint analysis if enabled
@@ -844,7 +852,7 @@ class LifecycleManager:
             elif action_type == "reboot":
                 # Topology changed -- tear down and reboot
                 await self.down()
-                return await self.apply(config, adapter_host, mock_host)
+                return await self.apply(config, adapter_host, mock_host, defer_ready=defer_ready)
 
             elif action_type == "add_node":
                 node = data["node"]
@@ -948,6 +956,9 @@ class LifecycleManager:
 
         # Update circuit to desired spec after processing all actions
         self._circuit = desired_spec
+        if self._pending_runtime_digest:
+            # Keep the previous project intact until mock startup succeeds.
+            return self._state
         save_circuit_spec(desired_spec, self.project_dir)
 
         if self._state:
@@ -958,7 +969,9 @@ class LifecycleManager:
 
     def mark_ready(self) -> None:
         """Allow fresh applies to reuse this boot once mock backends are wired."""
-        if self._state and self._pending_runtime_digest:
+        if self._state and self._circuit and self._pending_runtime_digest:
+            save_circuit_spec(self._circuit, self.project_dir)
+            self._state.updated_at = _now_iso()
             self._state.runtime_digest = self._pending_runtime_digest
             save_state(self._state, self.project_dir)
             self._pending_runtime_digest = ""
