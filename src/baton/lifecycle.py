@@ -369,6 +369,9 @@ class LifecycleManager:
 
         # Start new process under a temp name
         temp_name = f"{node_name}__swap"
+        if temp_name in self._adapters:
+            # A leading underscore is reserved by the node name schema.
+            temp_name = f"_{temp_name}"
         info = await self._process_mgr.start(
             temp_name, command, env=env,
             log_handler=self._log_collector.handler if self._log_collector else None,

@@ -252,6 +252,41 @@ def test_lock_during_swap_keeps_serving(routed):
     _step(routed, "race")
 
 
+@pytest.mark.parametrize("other", ["peer", "n__swap"])
+@pytest.mark.parametrize("interrupt", ["lock", "cancel"])
+def test_interrupted_swap_preserves_concurrent_slot(project_dir: Path, offline, other, interrupt):
+    spec = CircuitConfig(nodes=[NODE, NodeSpec(name=other, port=17002)])
+    save_circuit(spec.to_circuit_spec(), project_dir)
+    mgr = LifecycleManager(project_dir)
+    _finish(mgr.up())
+    _finish(mgr.slot("n", "sleep 61"))
+    mgr.set_routing("n", ROUTES["split"])
+    processes = mgr._process_mgr
+    original = processes.processes["n"]
+    swap = mgr.swap("n", "sleep 62")
+    assert swap.send(None) is None
+    candidate = next(info for info in processes.processes.values() if info is not original)
+    slot = mgr.slot(other, "sleep 63")
+    assert slot.send(None) is None
+    second = processes.processes[other]
+
+    if interrupt == "lock":
+        mgr.lock_routing("n")
+        with pytest.raises(RuntimeError, match="locked"):
+            _finish(swap)
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            swap.throw(asyncio.CancelledError())
+    _finish(slot)
+
+    assert candidate.process.returncode is not None
+    assert processes.processes["n"] is original
+    assert processes.is_running("n")
+    assert processes.is_running(other)
+    assert processes.processes[other] is second
+    assert load_state(project_dir).adapters[other].service.pid == second.pid
+
+
 def test_overlapping_swap_cannot_replace_pending_candidate(routed):
     processes = routed._process_mgr
     first = routed.swap("n", "sleep 62")
