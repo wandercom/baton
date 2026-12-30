@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, patch
 
@@ -65,7 +66,8 @@ def test_service_id_without_namespace():
 @pytest.mark.parametrize("method", ["deploy", "status", "teardown"])
 def test_project_required(client, circuit, method):
     with pytest.raises(ValueError, match="project"):
-        asyncio.run(getattr(GCPProvider(), method)(circuit, DeploymentTarget(provider="gcp")))
+        operation = getattr(GCPProvider(), method)(circuit, DeploymentTarget(provider="gcp"))
+        asyncio.run(asyncio.wait_for(operation, timeout=5))
     assert not client.mock_calls
 
 
@@ -74,6 +76,33 @@ def _check_container(service, image, expected_env):
     assert container.image == image
     assert [port.container_port for port in container.ports] == [8080]
     assert {item.name: item.value for item in container.env} == expected_env
+
+
+@asynccontextmanager
+async def _pending_deployment(coro, started):
+    deployment = asyncio.create_task(coro)
+    waiting = asyncio.create_task(started.wait())
+    loop = asyncio.get_running_loop()
+    try:
+        # The watchdog only bounds stalls. The operation stays gated by release.
+        async with asyncio.timeout(5):
+            await asyncio.wait([waiting, deployment], return_when=asyncio.FIRST_COMPLETED)
+            assert started.is_set()
+            assert not deployment.done()
+
+        # Queue a marker after shorter timers so their waiters resume before we check.
+        marker = asyncio.Event()
+        clock = loop.time
+        loop.call_later(3600, marker.set)
+        with patch.object(loop, "time", lambda: clock() + 3600):
+            async with asyncio.timeout(5):
+                await marker.wait()
+                assert not deployment.done()
+                yield deployment
+    finally:
+        waiting.cancel()
+        deployment.cancel()
+        await asyncio.gather(waiting, deployment, return_exceptions=True)
 
 
 @pytest.mark.parametrize("existing", [False, True])
@@ -105,27 +134,26 @@ def test_neighbor_update(client, circuit, existing, build, cancel):
         client.update_service.side_effect = [neighbor]
 
     async def exercise():
-        deployment = asyncio.create_task(GCPProvider().deploy(circuit, target))
-        waiting = asyncio.create_task(started.wait())
-        await asyncio.wait([waiting, deployment], return_when=asyncio.FIRST_COMPLETED)
-        assert not deployment.done()
-        assert started.is_set()
-        assert not outcomes
-        if cancel:
-            # A detached operation survives cancellation even if deploy delays its return.
-            deployment.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await deployment
-            assert outcomes == ["cancelled"]
-        else:
-            release.set()
-            state = await deployment
-            assert outcomes == ["completed"]
-            assert state.live_nodes == ["worker", "data-store"]
-            for node, tag in zip(circuit.nodes, tags):
-                adapter = state.adapters[node.name]
-                assert adapter.status == NodeStatus.ACTIVE
-                assert adapter.service.command == tag
+        deploy = GCPProvider().deploy(circuit, target)
+        async with _pending_deployment(deploy, started) as deployment:
+            assert not deployment.done()
+            assert started.is_set()
+            assert not outcomes
+            if cancel:
+                # A detached operation survives cancellation even if deploy delays its return.
+                deployment.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await deployment
+                assert outcomes == ["cancelled"]
+            else:
+                release.set()
+                state = await deployment
+                assert outcomes == ["completed"]
+                assert state.live_nodes == ["worker", "data-store"]
+                for node, tag in zip(circuit.nodes, tags):
+                    adapter = state.adapters[node.name]
+                    assert adapter.status == NodeStatus.ACTIVE
+                    assert adapter.service.command == tag
 
     tags = ["gcr.io/paper-lab/demo-worker:latest", "gcr.io/paper-lab/demo-data-store:latest"]
     with patch("baton.image.ImageBuilder", autospec=True) as builder:
@@ -162,7 +190,7 @@ def test_failed_neighbor_deployment(client, circuit):
     failed = _operation(URLS[1])
     failed.result.side_effect = RuntimeError("creation failed")
     client.create_service.side_effect = [_operation(URLS[0]), failed]
-    state = asyncio.run(GCPProvider().deploy(circuit, _target()))
+    state = asyncio.run(asyncio.wait_for(GCPProvider().deploy(circuit, _target()), timeout=5))
     assert state.live_nodes == ["worker"]
     assert state.adapters["data-store"].status == NodeStatus.FAULTED
     client.update_service.assert_not_awaited()
@@ -173,7 +201,7 @@ def test_neighbor_update_failure_is_reported(client, circuit, caplog):
     update = _operation(URLS[0])
     update.result.side_effect = RuntimeError("revision rejected")
     client.update_service.return_value = update
-    state = asyncio.run(GCPProvider().deploy(circuit, _target()))
+    state = asyncio.run(asyncio.wait_for(GCPProvider().deploy(circuit, _target()), timeout=5))
     assert "Could not update [worker] with neighbor URLs: revision rejected" in caplog.text
     assert state.live_nodes == ["worker", "data-store"]
 

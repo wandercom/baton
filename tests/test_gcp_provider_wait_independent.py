@@ -13,6 +13,7 @@ import pytest
 from baton.providers.gcp import GCPProvider
 from baton.schemas import CircuitSpec, EdgeSpec, NodeSpec, NodeStatus
 from tests.test_gcp import _make_target, _mock_gcp_modules
+from tests.test_gcp_provider_offline import _pending_deployment
 
 
 class _NeighborUpdate:
@@ -71,11 +72,8 @@ async def _deploy_worker(*, existing=False, build=False):
         patch("baton.image.ImageBuilder", autospec=True) as builder,
         patch("asyncio.sleep", new_callable=AsyncMock),
     ):
-        deployment = asyncio.create_task(GCPProvider().deploy(circuit, target))
-        started = asyncio.create_task(neighbor.started.wait())
-        try:
-            # A missing result() call must fail instead of hanging the test.
-            await asyncio.wait({deployment, started}, return_when=asyncio.FIRST_COMPLETED)
+        deploy = GCPProvider().deploy(circuit, target)
+        async with _pending_deployment(deploy, neighbor.started) as deployment:
             assert neighbor.started.is_set()
             assert not deployment.done()
             assert not neighbor.finished.is_set()
@@ -99,12 +97,10 @@ async def _deploy_worker(*, existing=False, build=False):
                 builder.return_value.push.assert_awaited_once_with(tag)
             else:
                 builder.assert_not_called()
-            yield deployment, neighbor
-        finally:
-            neighbor.release.set()
-            started.cancel()
-            deployment.cancel()
-            await asyncio.gather(started, deployment, return_exceptions=True)
+            try:
+                yield deployment, neighbor
+            finally:
+                neighbor.release.set()
 
 
 @pytest.mark.parametrize("existing", [False, True], ids=["new", "existing"])
