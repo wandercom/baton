@@ -133,6 +133,8 @@ def test_build_create_and_wire_services(client, circuit, target, builder):
     assert builder.push.await_args_list == [call(api_tag), call(worker_tag)]
     assert state.live_nodes == ["api", "job-worker"]
     assert all(state.adapters[n].status == NodeStatus.ACTIVE for n in state.live_nodes)
+    policies = client.set_iam_policy.await_args_list
+    assert [req.kwargs["request"]["resource"] for req in policies] == [API, WORKER]
 
     api, worker = client.create_service.await_args_list
     for request, name, tag, node in [
@@ -170,6 +172,7 @@ def test_existing_worker_update_supplies_neighbor_url(client, circuit, target):
     worker_update.result.assert_awaited_once_with()
     neighbor_update.result.assert_awaited_once_with()
     assert worker.name == WORKER
+    assert [port.container_port for port in worker.template.containers[0].ports] == [8080]
     assert worker.template.containers[0].image == "gcr.io/demo-project/demo-app-job-worker:latest"
     assert api.name == API
     env = {var.name: var.value for var in api.template.containers[0].env}
@@ -179,8 +182,10 @@ def test_existing_worker_update_supplies_neighbor_url(client, circuit, target):
 
 
 @pytest.mark.parametrize("existing_worker", [False, True])
-@pytest.mark.parametrize("blocked", [False, True])
-def test_deploy_waits_for_neighbor_update(client, circuit, target, existing_worker, blocked):
+@pytest.mark.parametrize("blocked, turns", [(False, 0), (True, 0), (True, 5)])
+def test_deploy_waits_for_neighbor_update(
+    client, circuit, target, existing_worker, blocked, turns
+):
     neighbor = client.update_service.return_value
     if existing_worker:
         client.create_service.side_effect = [operation(API_URL), RuntimeError("Already Exists")]
@@ -189,20 +194,30 @@ def test_deploy_waits_for_neighbor_update(client, circuit, target, existing_work
     async def check_completion():
         started = asyncio.Event()
         release = asyncio.Event()
+        finished = asyncio.Event()
         if not blocked:
             release.set()
 
         async def result():
             started.set()
             await release.wait()
+            finished.set()
+
+        async def deploy_and_record_completion():
+            state = await GCPProvider().deploy(circuit, target)
+            return state, finished.is_set()
 
         neighbor.result.side_effect = result
-        deploy = asyncio.create_task(GCPProvider().deploy(circuit, target))
+        deploy = asyncio.create_task(deploy_and_record_completion())
         await asyncio.wait_for(started.wait(), timeout=1)
         if blocked:
             assert not deploy.done()
+            for _ in range(turns):
+                await asyncio.sleep(0)
+                assert not deploy.done()
             release.set()
-        state = await asyncio.wait_for(deploy, timeout=1)
+        state, finished_at_return = await asyncio.wait_for(deploy, timeout=1)
+        assert finished_at_return
         neighbor.result.assert_awaited_once_with()
         assert state.live_nodes == ["api", "job-worker"]
 
@@ -236,6 +251,19 @@ def test_teardown_continues_after_error_and_clears_urls(client, circuit, target,
         failed.result.assert_awaited_once_with()
     deleted.result.assert_awaited_once_with()
     assert provider._service_urls == {}
+
+
+@pytest.mark.parametrize("indices", [[], [0], [1], [0, 0], [1, 1]])
+def test_missing_readiness_condition(client, circuit, target, indices):
+    api = service_status(API_URL, 4, 4)
+    api.conditions = [api.conditions[i] for i in indices]
+    client.get_service.side_effect = [api, service_status(WORKER_URL, 4, 4)]
+
+    state = asyncio.run(GCPProvider().status(circuit, target))
+
+    assert state.live_nodes == ["job-worker"]
+    assert state.adapters["api"].status == NodeStatus.LISTENING
+    assert state.collapse_level == CollapseLevel.PARTIAL
 
 
 def service_status(uri, routes, configurations):
