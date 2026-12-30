@@ -104,6 +104,25 @@ def test_unslot_writer_order(circuit, serialized, order):
         asyncio.run(run_action(circuit, order))
 
 
+@pytest.mark.parametrize("via_link", [False, True])
+async def test_repeated_unslot_project_path(tmp_path, monkeypatch, via_link):
+    project = tmp_path / "project"
+    (project / "sub").mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(project / "sub", target_is_directory=True)
+    (project / "baton.yaml").write_text("nodes: [{name: a, port: 8001}]\n")
+    save_state(CircuitState(live_nodes=["a"], owner_pid=1234), project)
+    monkeypatch.setattr(cli, "_owner_alive", lambda state: True)
+    directory = link / ".." if via_link else project
+    args = Namespace(dir=str(directory), node="a", remote=None)
+
+    with patch.object(cli, "_control_post", return_value=(200, "{}")) as post:
+        for attempt in (1, 2):
+            assert await cli._cmd_unslot(args) == 0
+            assert post.await_count == attempt
+            assert load_state(project).live_nodes == []
+
+
 @pytest.mark.parametrize("interrupt", [False, True])
 def test_partial_write(circuit, interrupt):
     before, after = snapshot("ab"), snapshot("b")
