@@ -45,16 +45,21 @@ def derive_circuit(
     """
     by_name = {m.name: m for m in manifests}
 
-    # Assign ports
+    # Reserve fixed ports before assigning automatic ports in manifest order.
     used_ports: set[int] = set()
+    for m in manifests:
+        if m.port == 0:
+            continue
+        if m.port in used_ports:
+            raise ValueError(f"Port conflict for service '{m.name}': {m.port}")
+        used_ports.add(m.port)
+
     nodes: list[NodeSpec] = []
     for m in manifests:
         port = m.port
         if port == 0:
             port = _next_port(used_ports)
-        if port in used_ports:
-            raise ValueError(f"Port conflict for service '{m.name}': {port}")
-        used_ports.add(port)
+            used_ports.add(port)
 
         contract = m.mock_spec or m.api_spec
         nodes.append(NodeSpec(
