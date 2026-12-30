@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -78,6 +79,7 @@ class LifecycleManager:
 
     def __init__(self, project_dir: str | Path):
         self.project_dir = Path(project_dir)
+        self._up_lock = asyncio.Lock()
         self._adapters: dict[str, Adapter] = {}
         self._controls: dict[str, AdapterControlServer] = {}
         self._process_mgr = ProcessManager()
@@ -112,45 +114,88 @@ class LifecycleManager:
                   Mock generation is handled by collapse module.
             adapter_host: Host address for adapter servers to bind on.
         """
-        self._circuit = load_circuit(self.project_dir)
+        if self._up_lock.locked() or self._adapters:
+            raise RuntimeError("Circuit is already starting or running")
+
+        async with self._up_lock:
+            return await self._start_adapters(mock, adapter_host)
+
+    async def _start_adapters(self, mock: bool, adapter_host: str) -> CircuitState:
+        circuit = load_circuit(self.project_dir)
         # Load the full config so control-plane auth (security.control) is applied
         # in this boot path too (dashboard --serve), not just the apply/provider paths.
         _up_config = load_circuit_config(self.project_dir)
         ensure_baton_dir(self.project_dir)
 
         from baton.service_log import ServiceLogCollector
-        self._log_collector = ServiceLogCollector(self.project_dir)
+        log_collector = ServiceLogCollector(self.project_dir)
 
         import os
-        self._state = CircuitState(
-            circuit_name=self._circuit.name,
+        state = CircuitState(
+            circuit_name=circuit.name,
             collapse_level=CollapseLevel.FULL_MOCK if mock else CollapseLevel.FULL_LIVE,
             owner_pid=os.getpid(),
             started_at=_now_iso(),
             updated_at=_now_iso(),
         )
 
-        for node in self._circuit.nodes:
-            if adapter_host != "127.0.0.1":
-                node = node.model_copy(update={"host": adapter_host})
-            adapter = Adapter(node)
-            await adapter.start()
-            self._adapters[node.name] = adapter
+        adapters = {}
+        controls = {}
+        async with AsyncExitStack() as rollback:
+            for node in circuit.nodes:
+                if adapter_host != "127.0.0.1":
+                    node = node.model_copy(update={"host": adapter_host})
+                adapter = Adapter(node)
+                rollback.push_async_callback(adapter.stop)
+                await adapter.start()
+                adapters[node.name] = adapter
 
-            control = AdapterControlServer(adapter, security=_up_config.security)
-            await control.start()
-            self._controls[node.name] = control
+                control = AdapterControlServer(adapter, security=_up_config.security)
+                rollback.push_async_callback(control.stop)
+                await control.start()
+                controls[node.name] = control
 
-            self._state.adapters[node.name] = AdapterState(
-                node_name=node.name,
-                status=NodeStatus.LISTENING,
-            )
+                state.adapters[node.name] = AdapterState(
+                    node_name=node.name,
+                    status=NodeStatus.LISTENING,
+                )
+
+            # apply() can finish while a bind is pending. Keep its listeners
+            # registered and validate the combined topology before committing.
+            if self._adapters:
+                if not self._circuit or not self._state or self._circuit.name != circuit.name:
+                    raise RuntimeError("Circuit changed during startup")
+                circuit = CircuitSpec(
+                    name=circuit.name,
+                    version=circuit.version,
+                    nodes=circuit.nodes + self._circuit.nodes,
+                    edges=circuit.edges + self._circuit.edges,
+                )
+                # Keep the runtime state and log scanner installed by apply().
+                # A service may already have been slotted while startup waited.
+                state = self._state.model_copy(update={
+                    "adapters": {**state.adapters, **self._state.adapters},
+                    "updated_at": _now_iso(),
+                })
+                state.collapse_level = self._collapse_level_for(state, circuit)
+                log_collector = self._log_collector
+                if self._taint_scanner is not None:
+                    for adapter in adapters.values():
+                        adapter.set_taint_scanner(self._taint_scanner)
+
+            save_state(state, self.project_dir)
+            rollback.pop_all()
+
+        self._circuit = circuit
+        self._log_collector = log_collector
+        self._state = state
+        self._adapters.update(adapters)
+        self._controls.update(controls)
 
         # Warn if no ingress nodes defined
         if not self._circuit.ingress_nodes:
             logger.warning("No ingress nodes defined. Consider adding --role ingress to entry-point nodes.")
 
-        save_state(self._state, self.project_dir)
         logger.info(f"Circuit '{self._circuit.name}' is up with {len(self._adapters)} nodes")
         return self._state
 
@@ -940,8 +985,12 @@ class LifecycleManager:
     def _compute_collapse_level(self) -> CollapseLevel:
         if not self._state or not self._circuit:
             return CollapseLevel.FULL_MOCK
-        total = len(self._circuit.nodes)
-        live = len(self._state.live_nodes)
+        return self._collapse_level_for(self._state, self._circuit)
+
+    @staticmethod
+    def _collapse_level_for(state: CircuitState, circuit: CircuitSpec) -> CollapseLevel:
+        total = len(circuit.nodes)
+        live = len(state.live_nodes)
         if live == 0:
             return CollapseLevel.FULL_MOCK
         elif live == total:
