@@ -1076,7 +1076,8 @@ async def _cmd_collapse(args: argparse.Namespace) -> int:
 
         await mock_server.start(host=args.mock_host)
         try:
-            await mgr.configure_collapse(live, backends)
+            if mgr.adapters:
+                await mgr.configure_collapse(live, backends)
         except ConnectionError as e:
             print(f"Error: {e}", file=sys.stderr)
             return 1
