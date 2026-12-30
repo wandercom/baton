@@ -7,8 +7,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
-
 from baton.dora import (
     DORAMetrics,
     EVENTS_FILE,
@@ -503,19 +501,36 @@ def test_recovery_must_be_strictly_later_on_the_same_node():
     assert _compute_mttr([_event(0)], recoveries) == [7.0]
 
 
-def test_report_shows_recovery_cycle_count():
+def test_report_shows_recovery_cycle_count(request, tmp_path):
     metrics = DORAMetrics(mttr_p50=7.0, failure_count=3)
 
     assert "  Recovery cycles:     3" in format_dora(metrics).splitlines()
 
+    # Keep all recovery report scenarios in a single pytest case.
+    report_cases = [
+        item.name
+        for item in request.session.items
+        if item.parent is request.node.parent
+        and item.name.startswith("test_report_")
+        and "recovery_cycle" in item.name
+    ]
+    assert report_cases == [request.node.name]
 
-@pytest.mark.parametrize("cycles", [1, 2, 3])
-def test_report_counts_only_completed_recovery_cycles(tmp_path, cycles):
+    for cycles in (1, 2, 3):
+        project = tmp_path / str(cycles)
+        project.mkdir()
+        _check_completed_recovery_cycles(project, cycles)
+    _check_completed_recovery_cycles(tmp_path, 1, retry=True)
+
+
+def _check_completed_recovery_cycles(tmp_path: Path, cycles: int, retry: bool = False):
     for index in range(cycles):
         failure = {**_event(index * 10), "type": EventType.FAILURE_DETECTED}
         recovery = {**_event(index * 10 + 7), "type": EventType.RECOVERY}
         append_jsonl(tmp_path, EVENTS_FILE, failure)
         append_jsonl(tmp_path, EVENTS_FILE, recovery)
+    if retry:
+        append_jsonl(tmp_path, EVENTS_FILE, {**_event(8), "type": EventType.RECOVERY})
     unmatched = {**_event(30), "type": EventType.FAILURE_DETECTED}
     append_jsonl(tmp_path, EVENTS_FILE, unmatched)
 
