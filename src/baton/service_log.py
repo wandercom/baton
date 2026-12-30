@@ -153,16 +153,22 @@ class ServiceLogCollector:
                 time.sleep(poll_interval)
 
         with open(path, "rb") as log_file:
+            def complete_lines(end: int | None = None) -> Iterator[bytes]:
+                while end is None or log_file.tell() < end:
+                    size = -1 if end is None else end - log_file.tell()
+                    chunk = log_file.readline(size)
+                    if not chunk:
+                        return
+                    # Binary readline stops only at LF. Split bare CRs too.
+                    for line in chunk.splitlines(keepends=True):
+                        if not line.endswith((b"\r", b"\n")):
+                            # Retry the unfinished record with the next append.
+                            log_file.seek(-len(line), 1)
+                            return
+                        yield line
+
             history: list[bytes] = []
-            while log_file.tell() < startup_end:
-                offset = log_file.tell()
-                line = log_file.readline()
-                if not line:
-                    break
-                # A line completed after startup belongs to the live stream.
-                if not line.endswith(b"\n") or log_file.tell() > startup_end:
-                    log_file.seek(offset)
-                    break
+            for line in complete_lines(startup_end):
                 if last_n != 0:
                     history.append(line)
 
@@ -177,16 +183,11 @@ class ServiceLogCollector:
                     yield record
 
             while True:
-                offset = log_file.tell()
-                line = log_file.readline()
-                if not line or not line.endswith(b"\n"):
-                    log_file.seek(offset)
-                    time.sleep(poll_interval)
-                    continue
-
-                text = line.decode("utf-8")
-                if not text.strip():
-                    continue
-                record = json.loads(text)
-                if _matches_filters(record, node=node, severity=severity):
-                    yield record
+                for line in complete_lines():
+                    text = line.decode("utf-8")
+                    if not text.strip():
+                        continue
+                    record = json.loads(text)
+                    if _matches_filters(record, node=node, severity=severity):
+                        yield record
+                time.sleep(poll_interval)

@@ -54,6 +54,22 @@ def test_logs_follow_zero_history(tmp_path, monkeypatch, capsys):
     assert "saved" not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("ending", [b"\r", b"\n", b"\r\n"])
+@pytest.mark.parametrize("limit", [0, 1])
+def test_follow_mixed_line_endings(tmp_path, monkeypatch, baton_dir, ending, limit):
+    path = baton_dir / service_log_module.LOGS_FILE
+    path.write_bytes(b'{"message": "saved"}' + ending)
+
+    def actions():
+        with path.open("ab") as stream:
+            stream.write(b'{"message": "new"}\n')
+        yield
+        yield
+
+    actual = _follow(tmp_path, monkeypatch, actions(), last_n=limit)
+    assert actual == [["saved"] if limit else [], ["new"], []]
+
+
 @pytest.mark.parametrize("blank", [b" \t\n", b"\xc2\xa0\n"])
 @pytest.mark.parametrize("limit", [0, 2])
 def test_logs_follow_skips_blank_lines(tmp_path, monkeypatch, baton_dir, capsys, blank, limit):
