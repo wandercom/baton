@@ -51,9 +51,9 @@ def _load_config() -> CircuitConfig | None:
         return None
 
 
-def _load_spec() -> CircuitSpec | None:
+def _load_spec(project_dir: str = "") -> CircuitSpec | None:
     """Load CircuitSpec from .baton/circuit.json or baton.yaml."""
-    d = _project_dir()
+    d = Path(project_dir).resolve() if project_dir else _project_dir()
     spec = load_circuit_spec(d)
     if spec:
         return spec
@@ -106,7 +106,11 @@ def resource_status() -> str:
 @mcp.resource("baton://topology")
 def resource_topology() -> str:
     """Circuit topology: nodes (name, port, role, mode) and edges (source -> target)."""
-    spec = _load_spec()
+    return _topology("")
+
+
+def _topology(project_dir: str) -> str:
+    spec = _load_spec(project_dir)
     if not spec:
         return "No circuit topology found. Create baton.yaml first."
 
@@ -421,9 +425,7 @@ def show_topology(project_dir: str = "") -> str:
     Args:
         project_dir: Project directory (defaults to BATON_PROJECT_DIR or cwd).
     """
-    if project_dir:
-        os.environ["BATON_PROJECT_DIR"] = project_dir
-    return resource_topology()
+    return _topology(project_dir)
 
 
 # ---------------------------------------------------------------------------
