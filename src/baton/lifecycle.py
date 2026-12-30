@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from baton.adapter import Adapter, BackendTarget
 from baton.adapter_control import AdapterControlServer
 from baton.config import load_circuit, load_circuit_config, save_circuit
 from baton.dora import EventType, record_event
-from baton.process import ProcessManager
+from baton.process import ProcessInfo, ProcessManager
 from baton.schemas import (
     AdapterState,
     CircuitConfig,
@@ -22,6 +23,7 @@ from baton.schemas import (
     CircuitState,
     CollapseLevel,
     EdgePolicy,
+    HealthVerdict,
     NodeRole,
     NodeStatus,
     RoutingConfig,
@@ -33,6 +35,18 @@ from baton.state import ensure_baton_dir, load_state, save_circuit_spec, save_st
 from baton.tracing import SpanExporter, create_span_exporter
 
 logger = logging.getLogger(__name__)
+
+
+def _restart_port(current: int) -> int:
+    """Choose a free loopback port distinct from even a non-listening incumbent."""
+    with socket.socket() as candidate:
+        candidate.bind(("127.0.0.1", 0))
+        port = candidate.getsockname()[1]
+        if port != current:
+            return port
+        with socket.socket() as alternate:
+            alternate.bind(("127.0.0.1", 0))
+            return alternate.getsockname()[1]
 
 
 def _now_iso() -> str:
@@ -212,7 +226,10 @@ class LifecycleManager:
 
         logger.info("Circuit is down")
 
-    async def slot(self, node_name: str, command: str, env: dict[str, str] | None = None, validate: bool = True, force: bool = False) -> None:
+    async def slot(
+        self, node_name: str, command: str, env: dict[str, str] | None = None,
+        validate: bool = True, force: bool = False, *, restart: bool = False,
+    ) -> None:
         """Slot a live service into a node's adapter.
 
         Starts the service process, waits for it to be ready,
@@ -258,40 +275,67 @@ class LifecycleManager:
                     f"Declaration gap for [{node_name}]: unauthorized tiers {gap.unauthorized_tiers}"
                 )
 
-        service_port = service_port_for(node.port)
+        service_port = _restart_port(adapter.backend.port) if restart else service_port_for(node.port)
 
         env = dict(env or {})
         env["BATON_SERVICE_PORT"] = str(service_port)
         env["BATON_NODE_NAME"] = node_name
         env["BATON_CONTROL_PORT"] = str(node.management_port)
 
+        target = BackendTarget(host="127.0.0.1", port=service_port)
+
+        async def prepare(info: ProcessInfo) -> None:
+            await asyncio.sleep(0.5)
+            if restart and info.process.returncode is not None:
+                raise RuntimeError(f"Replacement for [{node_name}] exited during startup")
+
+            # Runtime interface validation (if node has a contract)
+            if validate and node.contract and node.proxy_mode == "http":
+                from baton.compat import validate_service_runtime
+                validation = await validate_service_runtime(
+                    "127.0.0.1", service_port,
+                    node.contract, base_dir=self.project_dir,
+                )
+                if not validation.compatible:
+                    issues_str = "; ".join(i.detail for i in validation.issues)
+                    record_event(
+                        self.project_dir, EventType.VALIDATION_FAILED, node_name,
+                        detail=f"interface validation failed: {issues_str}",
+                    )
+                    raise ValueError(
+                        f"Service failed interface validation for [{node_name}]: {issues_str}"
+                    )
+
+            if restart:
+                candidate = Adapter(node)
+                candidate.set_backend(target)
+                attempts = 3 if node.proxy_mode == "tcp" else 1
+                for attempt in range(attempts):
+                    if attempt:
+                        await asyncio.sleep(0.5)
+                    if info.process.returncode is not None:
+                        raise RuntimeError(f"Replacement for [{node_name}] exited during startup")
+                    health = await candidate.health_check()
+                    if health.verdict == HealthVerdict.HEALTHY:
+                        break
+                else:
+                    raise RuntimeError(f"Replacement for [{node_name}] not ready: {health.detail}")
+
+            if restart and info.process.returncode is not None:
+                raise RuntimeError(f"Replacement for [{node_name}] exited during startup")
+            adapter.set_backend(target)
+
         info = await self._process_mgr.start(
             node_name, command, env=env,
             log_handler=self._log_collector.handler if self._log_collector else None,
+            prepare=prepare if restart else None,
         )
-
-        # Wait briefly for the service to start
-        await asyncio.sleep(0.5)
-
-        # Runtime interface validation (if node has a contract)
-        if validate and node.contract and node.proxy_mode == "http":
-            from baton.compat import validate_service_runtime
-            validation = await validate_service_runtime(
-                "127.0.0.1", service_port,
-                node.contract, base_dir=self.project_dir,
-            )
-            if not validation.compatible:
+        if not restart:
+            try:
+                await prepare(info)
+            except BaseException:
                 await self._process_mgr.stop(node_name)
-                issues_str = "; ".join(i.detail for i in validation.issues)
-                record_event(
-                    self.project_dir, EventType.VALIDATION_FAILED, node_name,
-                    detail=f"interface validation failed: {issues_str}",
-                )
-                raise ValueError(
-                    f"Service failed interface validation for [{node_name}]: {issues_str}"
-                )
-
-        adapter.set_backend(BackendTarget(host="127.0.0.1", port=service_port))
+                raise
 
         if self._state:
             self._state.adapters[node_name] = AdapterState(
@@ -702,7 +746,17 @@ class LifecycleManager:
         if self._state and node_name in self._state.adapters:
             service = self._state.adapters[node_name].service
             if service.command and not service.is_mock:
-                await self.slot(node_name, service.command)
+                # Finish retirement and persist the new PID before forwarding cancellation.
+                handoff = asyncio.create_task(self.slot(node_name, service.command, restart=True))
+                cancelled = False
+                while not handoff.done():
+                    try:
+                        await asyncio.shield(handoff)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                handoff.result()
+                if cancelled:
+                    raise asyncio.CancelledError
 
     async def _apply_via_provider(self, config: CircuitConfig) -> CircuitState:
         """Delegate apply to a deployment provider (non-local)."""

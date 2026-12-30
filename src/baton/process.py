@@ -11,6 +11,7 @@ import os
 import re
 import shlex
 import signal
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
@@ -67,6 +68,8 @@ class ProcessManager:
         command: str,
         env: dict[str, str] | None = None,
         log_handler: "Callable[[str, str, str], None] | None" = None,
+        *,
+        prepare: Callable[[ProcessInfo], Awaitable[None]] | None = None,
     ) -> ProcessInfo:
         """Start a subprocess for a node.
 
@@ -75,8 +78,9 @@ class ProcessManager:
             command: Shell command to run.
             env: Additional environment variables.
             log_handler: Optional callback(node_name, stream_name, line) for log capture.
+            prepare: Check a replacement before retiring the current process.
         """
-        if node_name in self._processes:
+        if prepare is None and node_name in self._processes:
             await self.stop(node_name)
 
         proc_env = dict(os.environ)
@@ -97,7 +101,7 @@ class ProcessManager:
             process=proc,
             node_name=node_name,
         )
-        self._processes[node_name] = info
+        previous = self._processes.get(node_name)
 
         if log_handler and proc.stdout:
             task_out = asyncio.create_task(
@@ -110,6 +114,17 @@ class ProcessManager:
             )
             info._log_tasks.append(task_err)
 
+        if prepare is not None:
+            try:
+                await prepare(info)
+            except BaseException:
+                await self._stop_process(node_name, info)
+                raise
+
+        self._processes[node_name] = info
+        if previous is not None:
+            await self._stop_process(node_name, previous)
+
         logger.info(f"Started process for [{node_name}]: pid={proc.pid} cmd={command}")
         return info
 
@@ -118,6 +133,11 @@ class ProcessManager:
         info = self._processes.pop(node_name, None)
         if info is None:
             return
+        await self._stop_process(node_name, info, timeout)
+
+    async def _stop_process(
+        self, node_name: str, info: ProcessInfo, timeout: float = 10.0,
+    ) -> None:
         # Cancel log reading tasks
         for task in info._log_tasks:
             task.cancel()
