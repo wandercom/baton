@@ -6,8 +6,9 @@ Manages the .baton/ directory: CircuitState as JSON, PID tracking.
 from __future__ import annotations
 
 import json
+import os
+import secrets
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 from baton.schemas import CircuitSpec, CircuitState
 
@@ -43,13 +44,15 @@ def load_state(project_dir: str | Path) -> CircuitState | None:
 
 def save_circuit_spec(circuit: CircuitSpec, project_dir: str | Path) -> None:
     """Save the running CircuitSpec to .baton/circuit.json for dry-run comparison."""
-    d = ensure_baton_dir(project_dir).resolve()
-    path = d / CIRCUIT_FILE
-    # Keep the previous snapshot readable until the new file is closed.
-    f = NamedTemporaryFile(mode="w", dir=d, delete=False)
-    temp_path = Path(f.name)
+    path = ensure_baton_dir(project_dir) / CIRCUIT_FILE
+    if path.is_symlink():
+        path = path.resolve()
+
+    # Stage beside the target without expanding long relative paths or folding "..".
+    temp_path = path.with_name(f".{secrets.token_hex(8)}")
+    fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        with f:
+        with os.fdopen(fd, "w") as f:
             json.dump(circuit.model_dump(), f, indent=2)
         temp_path.replace(path)
     except BaseException:

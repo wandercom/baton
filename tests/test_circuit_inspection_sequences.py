@@ -39,6 +39,29 @@ def chain() -> CircuitSpec:
 
 
 class TestCircuitPersistence:
+    @pytest.mark.parametrize("through_link", [False, True])
+    def test_save_circuit_file(self, chain, tmp_path: Path, through_link):
+        real = tmp_path / "real"
+        save_circuit_spec(chain, real)
+        project = real
+        if through_link:
+            project = tmp_path / "alias"
+            link = project / BATON_DIR / CIRCUIT_FILE
+            link.parent.mkdir(parents=True)
+            link.symlink_to("../../real/.baton/circuit.json")
+
+        updated = add_edge(chain, "end", "start")
+        assert save_circuit_spec(updated, project) is None
+        assert (project / BATON_DIR / CIRCUIT_FILE).is_symlink() == through_link
+        assert load_circuit_spec(project) == updated
+        assert load_circuit_spec(real) == updated
+
+    def test_long_relative_project_path(self, chain, tmp_path: Path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        project = Path(*(["a" * 228] * 4))
+        assert save_circuit_spec(chain, project) is None
+        assert load_circuit_spec(project) == chain
+
     @pytest.mark.parametrize("save_dir", [Path("project"), Path("alias/..")])
     def test_save_through_project_path(self, chain, tmp_path: Path, monkeypatch, save_dir):
         monkeypatch.chdir(tmp_path)
