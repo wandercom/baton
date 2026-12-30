@@ -80,6 +80,7 @@ class LifecycleManager:
         self.project_dir = Path(project_dir)
         self._adapters: dict[str, Adapter] = {}
         self._controls: dict[str, AdapterControlServer] = {}
+        self._swap_ports: dict[str, int] = {}
         self._process_mgr = ProcessManager()
         self._circuit: CircuitSpec | None = None
         self._state: CircuitState | None = None
@@ -194,21 +195,22 @@ class LifecycleManager:
             self._cert_manager.stop()
             self._cert_manager = None
 
+        # Detach before stopping processes so pending swaps cannot publish.
+        adapters, self._adapters = self._adapters, {}
         await self._process_mgr.stop_all()
 
         for name, control in self._controls.items():
             await control.stop()
         self._controls.clear()
 
-        for name, adapter in self._adapters.items():
-            await adapter.drain(timeout=5.0)
-            await adapter.stop()
-        self._adapters.clear()
+        for adapter in adapters.values():
+            try:
+                await adapter.drain(timeout=5.0)
+                await adapter.stop()
+            finally:
+                adapter.resume()
 
-        if self._state:
-            self._state.adapters.clear()
-            self._state.updated_at = _now_iso()
-            save_state(self._state, self.project_dir)
+        self._save_membership()
 
         logger.info("Circuit is down")
 
@@ -335,6 +337,9 @@ class LifecycleManager:
         Args:
             validate: If True, run runtime interface validation against the node's contract.
         """
+        if node_name in self._swap_ports:
+            raise RuntimeError(f"Cannot swap '{node_name}': swap already in progress")
+
         adapter = self._adapters.get(node_name)
         if adapter is None:
             raise ValueError(f"Node '{node_name}' not found in running circuit")
@@ -342,23 +347,52 @@ class LifecycleManager:
         if adapter.routing and adapter.routing.locked:
             raise RuntimeError(f"Cannot swap in '{node_name}': routing config is locked")
 
-        old_pid = self._process_mgr.get_pid(node_name)
+        # Reserve the port before the first await. A wired mock can keep
+        # listening on the default port even after a successful swap.
+        service_port = service_port_for(adapter.node.port)
+        if adapter.backend.is_configured:
+            occupied = set(self._swap_ports.values())
+            for current in self._adapters.values():
+                occupied.update((
+                    current.node.port, current.node.management_port,
+                    current.backend.port, service_port_for(current.node.port),
+                ))
+            instance = 1
+            while service_port in occupied:
+                service_port = service_port_for(adapter.node.port, instance=instance)
+                instance += 1
 
+        self._swap_ports[node_name] = service_port
+        temp_name = f"{node_name}__swap"
+        try:
+            await self._swap(adapter, temp_name, service_port, command, env, validate)
+        finally:
+            adapter.resume()
+            try:
+                if temp_name in self._process_mgr._processes:
+                    await self._process_mgr.stop(temp_name)
+            finally:
+                del self._swap_ports[node_name]
+
+    async def _swap(
+        self, adapter: Adapter, temp_name: str, service_port: int,
+        command: str, env: dict[str, str] | None, validate: bool,
+    ) -> None:
         node = adapter.node
-        service_port = service_port_for(node.port)
-
+        node_name = node.name
         env = dict(env or {})
         env["BATON_SERVICE_PORT"] = str(service_port)
         env["BATON_NODE_NAME"] = node_name
         env["BATON_CONTROL_PORT"] = str(node.management_port)
 
-        # Start new process under a temp name
-        temp_name = f"{node_name}__swap"
         info = await self._process_mgr.start(
             temp_name, command, env=env,
             log_handler=self._log_collector.handler if self._log_collector else None,
         )
         await asyncio.sleep(0.5)
+
+        if self._adapters.get(node_name) is not adapter:
+            return
 
         # Runtime interface validation (if node has a contract)
         if validate and node.contract and node.proxy_mode == "http":
@@ -368,7 +402,6 @@ class LifecycleManager:
                 node.contract, base_dir=self.project_dir,
             )
             if not validation.compatible:
-                await self._process_mgr.stop(temp_name)
                 issues_str = "; ".join(i.detail for i in validation.issues)
                 record_event(
                     self.project_dir, EventType.VALIDATION_FAILED, node_name,
@@ -378,39 +411,73 @@ class LifecycleManager:
                     f"Service failed interface validation for [{node_name}]: {issues_str}"
                 )
 
-        # Drain old connections
         await adapter.drain(timeout=10.0)
+        if self._adapters.get(node_name) is not adapter:
+            return
 
-        # Swap backend
+        # Publish without yielding. Until this point the old backend is intact.
+        processes = self._process_mgr._processes
+        if processes.get(temp_name) is not info or not self._process_mgr.is_running(temp_name):
+            raise RuntimeError(f"Replacement for '{node_name}' exited before swap")
+
+        replacement = AdapterState(
+            node_name=node_name,
+            status=NodeStatus.ACTIVE,
+            service=ServiceSlot(
+                command=command,
+                is_mock=False,
+                pid=info.pid,
+                started_at=_now_iso(),
+            ),
+        )
+        previous = adapter.backend
+        old = processes.get(node_name)
         adapter.set_backend(BackendTarget(host="127.0.0.1", port=service_port))
+        processes[node_name] = processes.pop(temp_name)
+        try:
+            self._save_membership(replacement)
+        except Exception:
+            processes[temp_name] = processes.pop(node_name)
+            if old is not None:
+                processes[node_name] = old
+            adapter.set_backend(previous)
+            raise
 
-        # Stop old process
-        if old_pid is not None:
-            await self._process_mgr.stop(node_name)
-
-        # Move temp process to the real name
-        if temp_name in self._process_mgr._processes:
-            self._process_mgr._processes[node_name] = self._process_mgr._processes.pop(temp_name)
-
-        if self._state:
-            self._state.adapters[node_name] = AdapterState(
-                node_name=node_name,
-                status=NodeStatus.ACTIVE,
-                service=ServiceSlot(
-                    command=command,
-                    is_mock=False,
-                    pid=info.pid,
-                    started_at=_now_iso(),
-                ),
-            )
-            self._state.updated_at = _now_iso()
-            save_state(self._state, self.project_dir)
+        # The same cleanup path retires the old process or a failed candidate.
+        if old is not None:
+            processes[temp_name] = old
 
         logger.info(f"Swapped service in [{node_name}] (new pid={info.pid})")
-        record_event(
-            self.project_dir, EventType.SWAP, node_name,
-            detail=f"hot-swap command={command} pid={info.pid}",
-        )
+        try:
+            record_event(
+                self.project_dir, EventType.SWAP, node_name,
+                detail=f"hot-swap command={command} pid={info.pid}",
+            )
+        except OSError:
+            logger.exception(f"Could not record swap event for [{node_name}]")
+
+    def _save_membership(self, replacement: AdapterState | None = None) -> None:
+        """Persist adapter records and their live membership together."""
+        state = self._state
+        if state is None:
+            return
+        updated = state.model_copy()
+        updated.adapters = {
+            name: entry for name, entry in state.adapters.items() if name in self._adapters
+        }
+        if replacement is not None:
+            updated.adapters[replacement.node_name] = replacement
+        updated.live_nodes = [
+            name for name, entry in updated.adapters.items()
+            if not entry.service.is_mock
+        ]
+        updated.collapse_level = self._compute_collapse_level(updated)
+        updated.updated_at = _now_iso()
+        save_state(updated, self.project_dir)
+        state.adapters = updated.adapters
+        state.live_nodes = updated.live_nodes
+        state.collapse_level = updated.collapse_level
+        state.updated_at = updated.updated_at
 
     async def slot_mock(self, node_name: str) -> None:
         """Replace a live service with nothing (adapter returns 503)."""
@@ -937,11 +1004,12 @@ class LifecycleManager:
 
         return self._state
 
-    def _compute_collapse_level(self) -> CollapseLevel:
-        if not self._state or not self._circuit:
+    def _compute_collapse_level(self, state: CircuitState | None = None) -> CollapseLevel:
+        state = state or self._state
+        if not state or not self._circuit:
             return CollapseLevel.FULL_MOCK
         total = len(self._circuit.nodes)
-        live = len(self._state.live_nodes)
+        live = len(state.live_nodes)
         if live == 0:
             return CollapseLevel.FULL_MOCK
         elif live == total:

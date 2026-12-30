@@ -1,0 +1,409 @@
+"""Hot-swap state and overlapping requests with in-memory HTTP streams."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import re
+from contextlib import asynccontextmanager
+from functools import wraps
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from baton import compat
+from baton.cli import _cmd_status
+from baton.collapse import compute_mock_backends
+from baton.config import load_circuit, save_circuit
+from baton.lifecycle import LifecycleManager
+from baton.schemas import CircuitSpec, CollapseLevel, NodeSpec, NodeStatus
+from baton.state import load_state
+
+
+def _reader(data):
+    reader = asyncio.StreamReader()
+    reader.feed_data(data)
+    reader.feed_eof()
+    return reader
+
+
+def _run(test):
+    @wraps(test)
+    def run(*args, **kwargs):
+        return asyncio.run(test(*args, **kwargs))
+
+    return run
+
+
+@pytest.fixture
+def boot(project_dir, monkeypatch):
+    manager = LifecycleManager(project_dir)
+    listeners = {}
+    launches = []
+    endpoints = {}
+
+    async def listen(handler, host, port, **kwargs):
+        listeners[port] = handler
+        return MagicMock(spec=asyncio.Server)
+
+    async def launch(command, **kwargs):
+        launches.append(command)
+        if command == "broken":
+            raise FileNotFoundError(command)
+        pid = 1000 + len(launches)
+        endpoints[pid] = ("127.0.0.1", int(kwargs["env"]["BATON_SERVICE_PORT"]))
+        return MagicMock(
+            spec=asyncio.subprocess.Process,
+            pid=pid,
+            stdout=None,
+            stderr=None,
+            returncode=None,
+        )
+
+    async def connect(host, port):
+        pid = manager._process_mgr.get_pid("b__swap")
+        if pid is None:
+            pid = manager._process_mgr.get_pid("b")
+        assert (host, port) == endpoints[pid]
+        data = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        return _reader(data), MagicMock(spec=asyncio.StreamWriter)
+
+    monkeypatch.setattr(asyncio, "start_server", listen)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(asyncio, "open_connection", connect)
+
+    async def get():
+        target = manager.adapters["b"].backend
+        pid = manager._process_mgr.get_pid("b")
+        assert (target.host, target.port) == endpoints[pid]
+        reader = _reader(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        writer = MagicMock(spec=asyncio.StreamWriter)
+        await listeners[17001](reader, writer)
+        assert writer.write.called
+        assert writer.write.call_args_list[0].args[0].startswith(b"HTTP/1.1 200 ")
+
+    async def start(contract=False, wired=True, partial=False):
+        nodes = [NodeSpec(name="b", port=17001, contract="api.yaml" if contract else "")]
+        if partial:
+            nodes.append(NodeSpec(name="c", port=17002))
+        if contract:
+            (project_dir / "api.yaml").write_text("paths: {/: {get: {}}}\n")
+        circuit = CircuitSpec(name="test", nodes=nodes)
+        save_circuit(circuit, project_dir)
+        await manager.up(mock=True)
+        if wired:
+            target = compute_mock_backends(circuit, live_nodes=set())["b"]
+            endpoints[None] = (target.host, target.port)
+            manager.adapters["b"].set_backend(target)
+        return manager, get, launches
+
+    return start
+
+
+def _status(manager, capsys, level, live):
+    args = argparse.Namespace(dir=manager.project_dir, remote=None)
+    assert _cmd_status(args) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert f"State:   {level}" in lines
+    assert [line for line in lines if line.startswith("Live:")] == live
+
+
+async def _live(manager, get, command="v2", level=CollapseLevel.FULL_LIVE):
+    assert not manager.adapters["b"]._draining
+    await get()
+    await get()
+    processes = manager._process_mgr.processes
+    assert set(processes) == {"b"}
+    assert manager._process_mgr.is_running("b")
+    assert processes["b"].command == command
+    state = load_state(manager.project_dir)
+    assert state == manager.state
+    assert set(state.adapters) == set(manager.adapters)
+    assert state.adapters["b"].status == NodeStatus.ACTIVE
+    service = state.adapters["b"].service
+    assert not service.is_mock
+    assert service.command == command
+    assert service.pid == processes["b"].pid
+    assert state.live_nodes == ["b"]
+    assert state.collapse_level == level
+
+
+def _down(manager, capsys):
+    assert not manager.adapters
+    assert not manager._process_mgr.processes
+    state = load_state(manager.project_dir)
+    assert state == manager.state
+    assert not state.adapters
+    assert state.live_nodes == []
+    assert state.collapse_level == CollapseLevel.FULL_MOCK
+    _status(manager, capsys, "full_mock", [])
+
+
+def _snapshot(manager):
+    adapter = manager.adapters["b"]
+    state = load_state(manager.project_dir)
+    assert state == manager.state
+    processes = manager._process_mgr.processes
+    return (
+        load_circuit(manager.project_dir),
+        adapter,
+        adapter.node,
+        (adapter.backend.host, adapter.backend.port),
+        {name: (info.pid, info.command, info.process.returncode)
+         for name, info in processes.items()},
+        state.adapters,
+        state.live_nodes,
+        state.collapse_level,
+    )
+
+
+async def _unchanged(manager, get, before):
+    assert not manager.adapters["b"]._draining
+    assert _snapshot(manager) == before
+    await get()
+
+
+@_run
+async def test_plain_swap(boot, capsys):
+    manager, get, _ = await boot(wired=False)
+    await manager.swap("b", "v2")
+    _status(manager, capsys, "full_live", ["Live:    b"])
+    await _live(manager, get)
+
+
+@_run
+async def test_repeated_swap_partial(boot):
+    manager, get, _ = await boot(partial=True)
+    for command in ("v2", "v3"):
+        await manager.swap("b", command)
+        await _live(manager, get, command, CollapseLevel.PARTIAL)
+
+
+@_run
+async def test_down_after_swap(boot, capsys):
+    manager, _, _ = await boot(wired=False)
+    await manager.swap("b", "v2")
+    await manager.down()
+    _down(manager, capsys)
+
+
+@_run
+async def test_down_during_startup(boot, capsys, monkeypatch):
+    manager, _, _ = await boot(wired=False)
+    started = asyncio.Event()
+    start = manager._process_mgr.start
+
+    async def notify(*args, **kwargs):
+        info = await start(*args, **kwargs)
+        started.set()
+        return info
+
+    monkeypatch.setattr(manager._process_mgr, "start", notify)
+    async with asyncio.timeout(5):
+        pending = asyncio.create_task(manager.swap("b", "v2"))
+        await started.wait()
+        assert manager._process_mgr.is_running("b__swap")
+        await manager.down()
+        try:
+            await pending
+        except (RuntimeError, asyncio.CancelledError):
+            # Teardown may explicitly abort the pending swap.
+            if asyncio.current_task().cancelling():
+                raise
+        _down(manager, capsys)
+
+
+@asynccontextmanager
+async def _paused_swap(manager, entered, release):
+    async with asyncio.timeout(6):
+        task = asyncio.create_task(manager.swap("b", "v2"))
+        try:
+            await entered.wait()
+            assert not task.done()
+            yield task
+        finally:
+            release.set()
+            if not task.cancelled():
+                await task
+
+
+async def _refused(manager, launches, command):
+    before = _snapshot(manager)
+    draining = manager.adapters["b"]._draining
+    async with asyncio.timeout(1):
+        with pytest.raises((RuntimeError, ValueError)) as exc:
+            await manager.swap("b", command, validate=False)
+    message = str(exc.value).lower()
+    assert re.search(r"\bb\b", message)
+    assert "swap" in message
+    assert re.search(r"in progress|underway|already swapping|ongoing", message)
+    assert launches == ["v2"]
+    assert _snapshot(manager) == before
+    assert manager.adapters["b"]._draining == draining
+
+
+@_run
+async def test_overlap_during_validation(boot, monkeypatch):
+    manager, get, launches = await boot(contract=True)
+    entered, release = asyncio.Event(), asyncio.Event()
+    validate = compat.validate_service_runtime
+
+    async def pause(*args, **kwargs):
+        result = await validate(*args, **kwargs)
+        assert result.compatible
+        entered.set()
+        await release.wait()
+        return result
+
+    monkeypatch.setattr(compat, "validate_service_runtime", pause)
+    async with _paused_swap(manager, entered, release):
+        await _refused(manager, launches, "v3")
+    await _live(manager, get)
+
+
+@_run
+async def test_overlap_after_two_refused_probes(boot, monkeypatch):
+    manager, get, launches = await boot(contract=True)
+    entered, release = asyncio.Event(), asyncio.Event()
+    connect = asyncio.open_connection
+    attempts = 0
+
+    async def retry(host, port):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise ConnectionRefusedError
+        if attempts == 3:
+            entered.set()
+            await release.wait()
+        return await connect(host, port)
+
+    monkeypatch.setattr(asyncio, "open_connection", retry)
+    async with _paused_swap(manager, entered, release):
+        await _refused(manager, launches, "v3")
+    await _live(manager, get)
+
+
+@pytest.mark.parametrize("command", [None, "v3", "broken"])
+@_run
+async def test_request_held_across_drain(boot, monkeypatch, command):
+    manager, get, launches = await boot()
+    await get()
+    entered, release = asyncio.Event(), asyncio.Event()
+    draining = asyncio.Event()
+    connect = asyncio.open_connection
+    adapter = manager.adapters["b"]
+    drain = adapter.drain
+
+    async def hold(host, port):
+        connection = await connect(host, port)
+        entered.set()
+        await release.wait()
+        return connection
+
+    async def notify(timeout):
+        draining.set()
+        await drain(timeout=timeout)
+
+    monkeypatch.setattr(adapter, "drain", notify)
+    async with asyncio.timeout(6):
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "open_connection", hold)
+            request = asyncio.create_task(get())
+            await entered.wait()
+        try:
+            async with _paused_swap(manager, draining, release):
+                assert adapter._draining
+                assert not request.done()
+                if command:
+                    await _refused(manager, launches, command)
+        finally:
+            release.set()
+            await request
+    await _live(manager, get)
+
+
+@pytest.mark.parametrize("live", [False, True])
+@_run
+async def test_launch_failure(boot, live):
+    manager, get, _ = await boot()
+    if live:
+        await manager.swap("b", "v2")
+    before = _snapshot(manager)
+    with pytest.raises(FileNotFoundError):
+        await manager.swap("b", "broken")
+    await _unchanged(manager, get, before)
+    if live:
+        await _live(manager, get)
+
+
+@_run
+async def test_unreachable_replacement(boot, monkeypatch):
+    manager, get, _ = await boot(contract=True)
+    before = _snapshot(manager)
+    with monkeypatch.context() as patch:
+        probe = AsyncMock(side_effect=ConnectionRefusedError)
+        patch.setattr(asyncio, "open_connection", probe)
+        with pytest.raises(ValueError, match="unreachable"):
+            await manager.swap("b", "v2")
+        assert probe.await_count == 3
+    await _unchanged(manager, get, before)
+
+
+@_run
+async def test_missing_contract_endpoint(boot, monkeypatch):
+    manager, get, _ = await boot(contract=True)
+    before = _snapshot(manager)
+
+    async def missing(host, port):
+        data = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+        return _reader(data), MagicMock(spec=asyncio.StreamWriter)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio, "open_connection", missing)
+        with pytest.raises(ValueError, match="404"):
+            await manager.swap("b", "v2")
+    await _unchanged(manager, get, before)
+
+
+@_run
+async def test_cancel_during_drain(boot, monkeypatch):
+    manager, get, _ = await boot()
+    before = _snapshot(manager)
+    entered, release = asyncio.Event(), asyncio.Event()
+    adapter = manager.adapters["b"]
+    drain = adapter.drain
+
+    async def pause(timeout):
+        await drain(timeout=timeout)
+        entered.set()
+        await release.wait()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(adapter, "drain", pause)
+        async with _paused_swap(manager, entered, release) as task:
+            assert adapter._draining
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    await _unchanged(manager, get, before)
+    await manager.swap("b", "v3")
+    await _live(manager, get, "v3")
+
+
+@_run
+async def test_drain_exception(boot, monkeypatch):
+    manager, get, _ = await boot()
+    before = _snapshot(manager)
+    adapter = manager.adapters["b"]
+    drain = adapter.drain
+
+    async def fail(timeout):
+        await drain(timeout=timeout)
+        raise RuntimeError("drain interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(adapter, "drain", fail)
+        with pytest.raises(RuntimeError, match="drain interrupted"):
+            await manager.swap("b", "v2")
+    await _unchanged(manager, get, before)
