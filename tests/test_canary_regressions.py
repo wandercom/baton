@@ -1,4 +1,8 @@
-"""Regression tests for canary routing, evaluation and selection."""
+"""Regression tests for canary routing, evaluation and selection.
+
+S-baton-368-1 explicitly requires this separate file and excludes test_canary.py
+from edits, an exception to the one-file-per-module convention.
+"""
 
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -9,9 +13,10 @@ from baton.dora import EventType
 from baton.schemas import RoutingConfig, RoutingStrategy, RoutingTarget
 
 
-def _evaluate(requests, latency_ms, project_dir=None):
+def _routing_update(latencies, project_dir=None):
+    requests = len(latencies)
     metrics = AdapterMetrics(requests_total=requests, status_2xx=requests)
-    for _ in range(requests):
+    for latency_ms in latencies:
         metrics.record_latency(latency_ms)
 
     routing = RoutingConfig(
@@ -25,10 +30,15 @@ def _evaluate(requests, latency_ms, project_dir=None):
     lifecycle = Mock()
     controller = CanaryController(adapter, "api", lifecycle, project_dir=project_dir)
     controller._evaluate()
+    return lifecycle.set_routing
 
-    lifecycle.set_routing.assert_called_once()
-    node, config = lifecycle.set_routing.call_args.args
+
+def _evaluate(requests, latency_ms, project_dir=None):
+    update = _routing_update([latency_ms] * requests, project_dir)
+    update.assert_called_once()
+    node, config = update.call_args.args
     assert node == "api"
+    assert config.strategy == RoutingStrategy.CANARY
     return {t.name: (t.host, t.port, t.weight) for t in config.targets}
 
 
@@ -61,4 +71,31 @@ def test_rollback_preserves_endpoints_and_reports_failure_before_rollback():
 def test_centroid_normalizes_each_metric_by_its_range():
     # Raw distance favors C because latency dominates the other metrics.
     candidates = {"A": (0, 100, 100), "B": (1, 1000, 200), "C": (2, 500, 300)}
+    assert centroid_select(candidates) == "B"
+
+
+def test_below_minimum_requests_leaves_routing_unchanged():
+    _routing_update([100] * 19).assert_not_called()
+
+
+def test_mixed_latencies_preserve_canary_strategy_at_p99_boundary():
+    for peak, weight in [(500, 25), (501, 0)]:
+        update = _routing_update([100] * 29 + [peak])
+        update.assert_called_once()
+        node, config = update.call_args.args
+        assert node == "api"
+        assert config.strategy == RoutingStrategy.CANARY
+        assert {t.name: t.weight for t in config.targets} == {
+            "stable": 100 - weight,
+            "canary": weight,
+        }
+
+
+def test_centroid_normalizes_error_rate():
+    candidates = {"A": (0, 100, 100), "B": (90, 200, 200), "C": (40, 300, 300)}
+    assert centroid_select(candidates) == "B"
+
+
+def test_centroid_normalizes_throughput():
+    candidates = {"A": (0, 100, 100), "B": (1, 200, 1000), "C": (2, 300, 500)}
     assert centroid_select(candidates) == "B"
