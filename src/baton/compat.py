@@ -147,9 +147,9 @@ def _extract_response_schema(operation: dict, spec: dict) -> Any:
     success = responses.get("200") or responses.get("201") or {}
     content = success.get("content", {}).get("application/json", {})
     legacy = str(spec.get("openapi", "")).startswith("3.0")
-    resolved: dict[frozenset[int], dict] = {}
+    resolved: dict[tuple[frozenset[int], frozenset[int]], dict] = {}
 
-    def resolve(parts: list) -> dict | bool:
+    def resolve(parts: list, expanded: frozenset[int] = frozenset()) -> dict | bool:
         # Collect the constraints at one location before descending into children.
         constraints = {}
         visited = set()
@@ -167,7 +167,7 @@ def _extract_response_schema(operation: dict, spec: dict) -> Any:
             parts.extend(part.get("allOf", []))
             constraints[id(part)] = part
 
-        key = frozenset(constraints)
+        key = (frozenset(constraints), expanded)
         if key in resolved:
             return resolved[key]
         result: dict = {}
@@ -206,6 +206,14 @@ def _extract_response_schema(operation: dict, spec: dict) -> Any:
             }
         if items:
             result["items"] = resolve(items)
+        # Each alternative also has to satisfy the constraints at this location.
+        for identity, part in constraints.items():
+            if identity not in expanded and part.get("oneOf"):
+                result["oneOf"] = [
+                    resolve([*constraints.values(), branch], expanded | {identity})
+                    for branch in part["oneOf"]
+                ]
+                break
         return result
 
     return resolve([content.get("schema", {})]) or None
@@ -274,6 +282,12 @@ def _compare_schemas(
         if pair in ancestors:
             continue
         ancestors = ancestors | {pair}
+
+        if "oneOf" in actual:
+            for branch in actual["oneOf"]:
+                if branch is not False:
+                    pending.append((expected, branch, location, ancestors))
+            continue
 
         expected_type = expected.get("type")
         actual_type = actual.get("type")
