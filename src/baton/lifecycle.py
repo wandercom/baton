@@ -296,6 +296,7 @@ class LifecycleManager:
         if self._state:
             self._state.adapters[node_name] = AdapterState(
                 node_name=node_name,
+                routing_config=adapter.routing.model_dump() if adapter.routing else None,
                 status=NodeStatus.ACTIVE,
                 adapter_pid=0,
                 service=ServiceSlot(
@@ -378,11 +379,18 @@ class LifecycleManager:
                     f"Service failed interface validation for [{node_name}]: {issues_str}"
                 )
 
-        # Drain old connections
-        await adapter.drain(timeout=10.0)
+        # Routing can be locked during startup or while connections drain.
+        if adapter.routing and adapter.routing.locked:
+            await self._process_mgr.stop(temp_name)
+            raise RuntimeError(f"Cannot swap in '{node_name}': routing config is locked")
 
-        # Swap backend
-        adapter.set_backend(BackendTarget(host="127.0.0.1", port=service_port))
+        try:
+            await adapter.drain(timeout=10.0)
+            adapter.set_backend(BackendTarget(host="127.0.0.1", port=service_port))
+        except (RuntimeError, asyncio.CancelledError):
+            adapter.resume()
+            await self._process_mgr.stop(temp_name)
+            raise
 
         # Stop old process
         if old_pid is not None:
@@ -395,6 +403,7 @@ class LifecycleManager:
         if self._state:
             self._state.adapters[node_name] = AdapterState(
                 node_name=node_name,
+                routing_config=adapter.routing.model_dump() if adapter.routing else None,
                 status=NodeStatus.ACTIVE,
                 service=ServiceSlot(
                     command=command,
@@ -418,12 +427,13 @@ class LifecycleManager:
         if adapter is None:
             raise ValueError(f"Node '{node_name}' not found in running circuit")
 
-        await self._process_mgr.stop(node_name)
         adapter.set_backend(BackendTarget())
+        await self._process_mgr.stop(node_name)
 
         if self._state:
             self._state.adapters[node_name] = AdapterState(
                 node_name=node_name,
+                routing_config=adapter.routing.model_dump() if adapter.routing else None,
                 status=NodeStatus.LISTENING,
             )
             if node_name in self._state.live_nodes:
