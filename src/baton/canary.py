@@ -290,6 +290,10 @@ class CanaryController:
             elif t.name == "canary":
                 canary_target = t
 
+        # In a two-target split the other endpoint is stable even if renamed.
+        if stable_target is None and canary_target is not None and len(routing.targets) == 2:
+            stable_target = next(t for t in routing.targets if t.name != "canary")
+
         if stable_target is None:
             logger.error(f"[{self._node_name}] No stable target found for rollback")
             self._outcome = "rolled_back"
@@ -304,7 +308,7 @@ class CanaryController:
         # Set 100% stable, 0% canary
         targets = [
             RoutingTarget(
-                name="stable",
+                name=stable_target.name,
                 host=stable_target.host,
                 port=stable_target.port,
                 weight=100,
