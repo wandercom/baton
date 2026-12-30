@@ -13,7 +13,7 @@ import pytest
 from baton import lifecycle
 from baton.cli import _cmd_down
 from baton.config import save_circuit
-from baton.schemas import CircuitSpec, CircuitState, NodeSpec
+from baton.schemas import CircuitConfig, CircuitSpec, CircuitState, NodeSpec
 from baton.state import load_state
 
 
@@ -36,21 +36,31 @@ def circuit(tmp_path, monkeypatch):
                 del listeners[self.port]
 
     class Adapter(Listener):
-        def __init__(self, node):
+        def __init__(self, node, ssl_context=None):
             self.node = node
             self.port = node.port
+
+        def set_span_exporter(self, exporter):
+            self.exporter = exporter
 
         async def drain(self, timeout):
             pass
 
     class Control(Listener):
         fault = None
+        binding = asyncio.Event()
+        resume = asyncio.Event()
 
         def __init__(self, adapter, security):
             self.adapter = adapter
             self.port = adapter.node.management_port
 
         async def start(self):
+            if self.fault == "pause_api":
+                if self.port == 27001:
+                    self.binding.set()
+                    await self.resume.wait()
+                return await super().start()
             if self.port == 27002:
                 assert listeners[17002] is self.adapter
                 assert listeners[27001].adapter is listeners[17001]
@@ -161,6 +171,40 @@ async def test_shutdown_owner(circuit, error):
         assert code != 0
         assert load_state(manager.project_dir) == snapshot
         assert manager.state == snapshot
+
+
+@pytest.mark.parametrize("apply_worker", [False, True])
+async def test_apply_during_startup(circuit, apply_worker):
+    manager, listeners, control = circuit
+    expected = {"api": 17001}
+    control.fault = "pause_api"
+    async with asyncio.timeout(5):
+        async with asyncio.TaskGroup() as tasks:
+            startup = tasks.create_task(manager.up())
+            await control.binding.wait()
+            if apply_worker:
+                config = CircuitConfig(name="demo", nodes=[NodeSpec(name="worker", port=17002)])
+                with (
+                    patch.object(lifecycle, "create_span_exporter", return_value=None),
+                    patch("baton.audit_sidecar.AuditSidecar", autospec=True),
+                ):
+                    await manager.apply(config)
+                expected["worker"] = 17002
+            control.resume.set()
+        state = startup.result().model_copy(deep=True)
+        saved = load_state(manager.project_dir)
+        nodes = {node.name: node.port for node in manager._circuit.nodes}
+        adapters = manager.adapters
+        controls = manager._controls.copy()
+        bound = listeners.copy()
+        await manager.down()
+    assert listeners == {}
+    assert nodes == expected
+    assert adapters == {name: bound[port] for name, port in expected.items()}
+    assert controls == {name: bound[port + 10000] for name, port in expected.items()}
+    assert set(state.adapters) == set(expected)
+    assert saved == state
+    assert load_state(manager.project_dir).adapters == {}
 
 
 async def test_second_control_failure(circuit):

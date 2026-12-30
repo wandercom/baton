@@ -160,14 +160,27 @@ class LifecycleManager:
                     status=NodeStatus.LISTENING,
                 )
 
+            # apply() can finish while a bind is pending. Keep its listeners
+            # registered and validate the combined topology before committing.
+            if self._adapters:
+                if not self._circuit or not self._state or self._circuit.name != circuit.name:
+                    raise RuntimeError("Circuit changed during startup")
+                circuit = CircuitSpec(
+                    name=circuit.name,
+                    version=circuit.version,
+                    nodes=circuit.nodes + self._circuit.nodes,
+                    edges=circuit.edges + self._circuit.edges,
+                )
+                state.adapters.update(self._state.adapters)
+
             save_state(state, self.project_dir)
             rollback.pop_all()
 
         self._circuit = circuit
         self._log_collector = log_collector
         self._state = state
-        self._adapters = adapters
-        self._controls = controls
+        self._adapters.update(adapters)
+        self._controls.update(controls)
 
         # Warn if no ingress nodes defined
         if not self._circuit.ingress_nodes:
