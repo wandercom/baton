@@ -25,6 +25,8 @@ class ProcessInfo:
     process: asyncio.subprocess.Process
     node_name: str = ""
     _log_tasks: list = field(default_factory=list, repr=False)
+    stopping: bool = False
+    _stop_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
 
 
 _ENV_VAR_RE = re.compile(r"\$([A-Z_][A-Z0-9_]*)")
@@ -115,9 +117,22 @@ class ProcessManager:
 
     async def stop(self, node_name: str, timeout: float = 10.0) -> None:
         """Stop a subprocess gracefully (SIGTERM, then SIGKILL after timeout)."""
-        info = self._processes.pop(node_name, None)
+        info = self._processes.get(node_name)
         if info is None:
             return
+        # Teardown and swap retirement may both be waiting for this child.
+        async with info._stop_lock:
+            if self._processes.get(node_name) is not info:
+                return
+            info.stopping = True
+            try:
+                await self._terminate(info, timeout)
+            finally:
+                if info.process.returncode is not None and self._processes.get(node_name) is info:
+                    del self._processes[node_name]
+
+    async def _terminate(self, info: ProcessInfo, timeout: float) -> None:
+        node_name = info.node_name
         # Cancel log reading tasks
         for task in info._log_tasks:
             task.cancel()
@@ -134,7 +149,7 @@ class ProcessManager:
                 proc.kill()
                 await proc.wait()
         except ProcessLookupError:
-            pass  # already gone
+            await proc.wait()  # The exit notification may still be pending.
         logger.info(f"Stopped process for [{node_name}]: pid={info.pid}")
 
     async def stop_all(self, timeout: float = 10.0) -> None:

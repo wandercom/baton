@@ -686,3 +686,66 @@ async def test_canary_after_swap(boot):
     assert stable.port == adapter.backend.port
     assert candidate.port != stable.port
     assert manager._process_mgr.is_running("b__canary")
+
+
+@_run
+async def test_cancel_down_while_process_still_exiting(boot, capsys):
+    manager, _, _ = await boot(partial=True)
+    await manager.swap("b", "v2")
+    adapter = manager.adapters["b"]
+    server = adapter._server
+    sibling = manager.adapters["c"]
+    other_server = sibling._server
+    process = manager._process_mgr.processes["b"].process
+    entered, release = asyncio.Event(), asyncio.Event()
+    exited = process.wait.side_effect
+
+    async def wait():
+        entered.set()
+        await release.wait()
+        return await exited()
+
+    process.wait.side_effect = wait
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(manager.down())
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert process.returncode is None
+        assert manager._process_mgr.processes["b"].process is process
+        assert manager.adapters == {"c": sibling}
+        assert not sibling._draining
+        other_server.close.assert_not_called()
+        assert adapter._draining or adapter._server is None
+        state = load_state(manager.project_dir)
+        assert state == manager.state
+        assert set(state.adapters) == {"c"}
+        assert state.live_nodes == []
+        assert state.collapse_level == CollapseLevel.FULL_MOCK
+        release.set()
+        await manager.down()
+    assert process.returncode == 0
+    for listener in (server, other_server):
+        listener.close.assert_called_once()
+        listener.wait_closed.assert_awaited_once()
+    assert not manager._closing
+    _down(manager, capsys)
+
+
+@pytest.mark.parametrize("exit_first", [True, False])
+@_run
+async def test_membership_on_sibling_swap(boot, capsys, exit_first):
+    manager, _, _ = await boot(partial=True)
+    await manager.swap("b", "v2")
+    process = manager._process_mgr.processes["b"].process
+    if exit_first:
+        await process.wait()
+    await manager.swap("c", "v3")
+    state = load_state(manager.project_dir)
+    assert state == manager.state
+    assert state.live_nodes == (["c"] if exit_first else ["b", "c"])
+    assert state.collapse_level == (CollapseLevel.PARTIAL if exit_first else CollapseLevel.FULL_LIVE)
+    assert state.adapters["b"].status == (NodeStatus.FAULTED if exit_first else NodeStatus.ACTIVE)
+    await manager.down()
+    _down(manager, capsys)

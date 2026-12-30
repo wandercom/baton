@@ -202,18 +202,20 @@ class LifecycleManager:
         self._closing.update(detached)
         closing = list(self._closing.items())
         self._adapters = {}
+        for _, adapter in closing:
+            adapter.begin_drain()
         try:
             try:
                 await self._process_mgr.stop_all()
             except BaseException:
-                # Listeners are still intact. Restore only surviving backends
-                # in the new registry so earlier swaps remain invalidated.
+                # A signalled child is still owned, but cannot serve again.
                 if self._state:
                     for name in detached:
                         entry = self._state.adapters[name]
-                        if entry.service.is_mock or self._process_mgr.is_running(name):
-                            self._adapters[name] = self._closing.pop(name)
-                    self._save_membership()
+                        if entry.service.is_mock or self._service_running(entry):
+                            adapter = self._closing.pop(name)
+                            self._adapters[name] = adapter
+                            adapter.resume()
                 raise
 
             for control in self._controls.values():
@@ -225,11 +227,7 @@ class LifecycleManager:
                 await adapter.stop()
                 del self._closing[name]
         finally:
-            # A swap may already have started draining any detached listener.
-            for _, adapter in closing:
-                adapter.resume()
-
-        self._save_membership()
+            self._save_membership()
 
         logger.info("Circuit is down")
 
@@ -384,7 +382,6 @@ class LifecycleManager:
         finally:
             try:
                 if temp_name in self._process_mgr._processes:
-                    # stop removes the process from the registry before waiting.
                     # Finish reaping it even if the caller cancels after commit.
                     cleanup = asyncio.create_task(self._process_mgr.stop(temp_name))
                     cancelled = False
@@ -519,6 +516,13 @@ class LifecycleManager:
             logger.exception(f"Could not record swap event for [{node_name}]")
         return True
 
+    def _service_running(self, entry: AdapterState) -> bool:
+        info = self._process_mgr._processes.get(entry.node_name)
+        return (
+            info is not None and info.pid == entry.service.pid
+            and not info.stopping and info.process.returncode is None
+        )
+
     def _save_membership(self, replacement: AdapterState | None = None) -> None:
         """Persist adapter records and their live membership together."""
         state = self._state
@@ -530,10 +534,14 @@ class LifecycleManager:
         }
         if replacement is not None:
             updated.adapters[replacement.node_name] = replacement
-        updated.live_nodes = [
-            name for name, entry in updated.adapters.items()
-            if not entry.service.is_mock
-        ]
+        updated.live_nodes = []
+        for name, entry in updated.adapters.items():
+            if entry.service.is_mock:
+                continue
+            if self._service_running(entry):
+                updated.live_nodes.append(name)
+            else:
+                updated.adapters[name] = entry.model_copy(update={"status": NodeStatus.FAULTED})
         updated.collapse_level = self._compute_collapse_level(updated)
         updated.updated_at = _now_iso()
         save_state(updated, self.project_dir)

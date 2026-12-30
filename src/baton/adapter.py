@@ -282,9 +282,12 @@ class Adapter:
             f"{self._node.host}:{self._node.port} ({self._node.proxy_mode})"
         )
 
+    def begin_drain(self) -> None:
+        self._draining = True
+
     async def drain(self, timeout: float = 30.0) -> None:
         """Stop accepting new connections, wait for active ones to finish."""
-        self._draining = True
+        self.begin_drain()
         if self._active_connections > 0:
             try:
                 await asyncio.wait_for(self._drain_event.wait(), timeout=timeout)
@@ -300,6 +303,7 @@ class Adapter:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+        self._draining = False
 
     async def health_check(self) -> HealthCheck:
         """Check backend reachability via the registered protocol handler."""
