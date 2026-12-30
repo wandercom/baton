@@ -10,6 +10,7 @@ import asyncio
 import collections
 import json
 import logging
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -189,12 +190,15 @@ class SignalAggregator:
             path = Path(project_dir) / BATON_DIR / SIGNALS_FILE
             if not path.exists():
                 return []
-            matches: collections.deque[dict] = collections.deque(maxlen=last_n)
+            matches: collections.deque[dict] = collections.deque(
+                maxlen=min(last_n, sys.maxsize)
+            )
             with open(path) as f:
                 for line in f:
-                    if line.strip():
+                    line = line.strip()
+                    if line:
                         record = json.loads(line)
-                        if record.get("node_name") == node:
+                        if isinstance(record, dict) and record.get("node_name") == node:
                             matches.append(record)
             return list(matches)
 

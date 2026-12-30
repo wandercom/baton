@@ -71,6 +71,28 @@ def test_skipped_bridge_keeps_original_timestamp(project_dir: Path, adapters):
     assert saved == expected
 
 
+@pytest.mark.parametrize("limit", [1, 9223372036854775808])
+def test_bridge_history_limit(project_dir: Path, adapters, limit: int):
+    aggregator = SignalAggregator(adapters, project_dir)
+    _, bridge = _save_run(aggregator, adapters, NODES, "2040-01-01T08:00:00Z")
+    _save_run(aggregator, adapters, ("yard",), "2040-01-01T08:01:00Z")
+
+    assert aggregator.query(node="bridge", last_n=limit) == [bridge]
+    saved = SignalAggregator.load_history(project_dir, node="bridge", last_n=limit)
+    assert saved == [bridge.model_dump()]
+
+
+@pytest.mark.parametrize("prefix", ["null\n", "\u00a0"])
+def test_bridge_history_prefix(project_dir: Path, adapters, prefix: str):
+    aggregator = SignalAggregator(adapters, project_dir)
+    (bridge,) = _save_run(aggregator, adapters, ("bridge",), "2040-01-01T08:00:00Z")
+    path = project_dir / ".baton" / SIGNALS_FILE
+    path.write_text(prefix + path.read_text())
+
+    saved = SignalAggregator.load_history(project_dir, node="bridge", last_n=1)
+    assert saved == [bridge.model_dump()]
+
+
 @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4, 5, 6, 8, 9, 10])
 def test_signal_history_sequences(project_dir: Path, adapters, seed: int):
     rng = random.Random(seed)
