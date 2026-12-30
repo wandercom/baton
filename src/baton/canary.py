@@ -101,7 +101,9 @@ class CanaryController:
         min_requests: int = 20,
     ):
         self._adapter = adapter
-        self._original_endpoints = self._rollout_endpoints(adapter.routing)
+        routing = adapter.routing
+        self._original_endpoints = self._rollout_endpoints(routing)
+        self._original_targets = tuple(routing.targets) if routing else ()
         self._node_name = node_name
         self._lifecycle = lifecycle
         self._project_dir = project_dir
@@ -295,18 +297,26 @@ class CanaryController:
         if (
             routing is None
             or routing.locked
-            or len(routing.targets) != 2
-            or not self._original_endpoints
+            or len(self._original_endpoints) != 2
             or self._rollout_endpoints(routing) != self._original_endpoints
         ):
             logger.warning(f"[{self._node_name}] Cannot roll back changed or locked routing")
             return
 
+        targets = routing.targets
+        if len(targets) > 2:
+            # Before promotion, the original route may still include idle standbys.
+            if tuple(targets) != self._original_targets:
+                return
+            targets = [t for t in targets if t.name in ("stable", "canary")]
+            if len(targets) != 2 or sum(t.weight for t in targets) != 100:
+                return
+
         config = RoutingConfig(
             strategy=RoutingStrategy.CANARY,
             targets=[
                 t.model_copy(update={"weight": 0 if t.name == "canary" else 100})
-                for t in routing.targets
+                for t in targets
             ],
         )
         self._lifecycle.set_routing(self._node_name, config)
