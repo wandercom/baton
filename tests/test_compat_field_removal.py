@@ -344,3 +344,70 @@ def test_recursive_items_without_provider_constraints(tmp_path: Path):
     report = _check_response(tmp_path, {"type": "array"}, ref, schemas)
     assert report.compatible
     assert report.issues == []
+
+
+def test_remove_last_closed_property(tmp_path: Path):
+    def write(name, schema):
+        paths = {"/x": {"get": _operation("200", schema)}}
+        (tmp_path / name).write_text(json.dumps({"openapi": "3.0.3", "paths": paths}))
+        return name
+
+    expected = write("expected.json", {"type": "object", "required": ["id"]})
+
+    def check(properties):
+        schema = {"properties": properties, "additionalProperties": False}
+        return _compare(tmp_path, write("actual.json", schema), expected)
+
+    fields = {"id": {"type": "string"}}
+    assert check(fields).compatible
+    report = check({})
+    assert check(fields).compatible
+    assert not report.compatible
+    issue, = report.issues
+    assert (issue.consumer, issue.path, issue.method) == ("viewer", "/x", "GET")
+    assert _missing_fields(issue.detail) == {"id"}
+
+
+def test_nullable_object_items(tmp_path: Path):
+    expected = _rows({"type": ["object", "null"], "required": ["id"]})
+    report = _check_response(tmp_path, _rows({"type": "object"}), expected)
+    assert not report.compatible
+    issue, = report.issues
+    assert _missing_fields(issue.detail) == {"[].id"}
+    assert _check_response(tmp_path, _rows({"type": "null"}), expected).compatible
+
+
+def test_yaml_field_name(tmp_path: Path):
+    path = tmp_path / "fields.yaml"
+    path.write_text("""openapi: 3.0.3
+paths:
+  /x:
+    get:
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                properties: {on: {type: boolean}}
+                required: [on]
+""")
+    quoted = tmp_path / "quoted.yaml"
+    quoted.write_text(path.read_text().replace("{on:", "{'on':").replace("[on]", "['on']"))
+    assert _compare(tmp_path, quoted.name, quoted.name).compatible
+    assert _compare(tmp_path, path.name, path.name).compatible
+    assert _compare(tmp_path, path.name, quoted.name).compatible
+
+
+def test_literal_and_nested_field_names(tmp_path: Path):
+    nested = {"type": "object", "required": ["id"]}
+    expected = {"required": ["data.id"], "properties": {"data": nested}}
+    fields = {"data": {"type": "object"}, "data.id": {"type": "string"}}
+    report = _check_response(tmp_path, {"properties": fields}, expected)
+    issue, = report.issues
+    assert _missing_fields(issue.detail) == {"data.id"}
+    del fields["data.id"]
+    report = _check_response(tmp_path, {"properties": fields}, expected)
+    assert not report.compatible
+    issue, = report.issues
+    assert _missing_fields(issue.detail) == {'["data.id"]', "data.id"}

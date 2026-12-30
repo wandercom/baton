@@ -77,6 +77,16 @@ def check_compatibility(
     return report
 
 
+class _OpenAPILoader(yaml.SafeLoader):
+    """Keep YAML 1.1 boolean aliases such as on and off as field names."""
+
+    def resolve(self, kind, value, implicit):
+        tag = super().resolve(kind, value, implicit)
+        if tag == "tag:yaml.org,2002:bool" and value.lower() not in ("true", "false"):
+            return "tag:yaml.org,2002:str"
+        return tag
+
+
 def _load_api_paths(
     base: Path, spec_path: str
 ) -> dict[str, dict[str, Any]]:
@@ -89,7 +99,7 @@ def _load_api_paths(
         return {}
     with open(full_path) as f:
         if full_path.suffix in (".yaml", ".yml"):
-            spec = yaml.safe_load(f)
+            spec = yaml.load(f, Loader=_OpenAPILoader)
         else:
             spec = json.load(f)
     if not spec or "paths" not in spec:
@@ -171,6 +181,8 @@ def _extract_response_schema(operation: dict, spec: dict) -> Any:
                     result["type"] = sorted(common)
                 else:
                     result["type"] = part["type"]
+            if part.get("additionalProperties") is False:
+                result["additionalProperties"] = False
             required.update(part.get("required", []))
             for name, child in part.get("properties", {}).items():
                 properties.setdefault(name, []).append(child)
@@ -222,6 +234,12 @@ def _compare_paths(
                 )
 
 
+def _field_path(location: str, name: str) -> str:
+    if not name or any(char in name for char in ".[]"):
+        return f"{location}[{json.dumps(name, ensure_ascii=False)}]"
+    return f"{location}.{name}" if location else name
+
+
 def _compare_schemas(
     consumer: str,
     provider: str,
@@ -260,16 +278,20 @@ def _compare_schemas(
             ))
             continue
 
-        prefix = f"{location}." if location else ""
-        actual_props = actual.get("properties", {})
-        for name in expected.get("required", []):
-            if name not in actual_props or actual_props[name] is False:
-                missing.add(prefix + name)
-        for name, child in expected.get("properties", {}).items():
-            provided = actual_props.get(name)
-            if isinstance(child, dict) and isinstance(provided, dict):
-                pending.append((child, provided, prefix + name, ancestors))
+        # Object and array keywords only apply to values of the matching type.
+        types = _schema_types(actual_type) if actual_type is not None else None
+        if types is None or "object" in types:
+            actual_props = actual.get("properties", {})
+            for name in expected.get("required", []):
+                if name not in actual_props or actual_props[name] is False:
+                    missing.add(_field_path(location, name))
+            for name, child in expected.get("properties", {}).items():
+                provided = actual_props.get(name)
+                if isinstance(child, dict) and isinstance(provided, dict):
+                    pending.append((child, provided, _field_path(location, name), ancestors))
 
+        if types is not None and "array" not in types:
+            continue
         # False forbids items. True, {} and absent items impose no constraints.
         exp_items = expected.get("items")
         act_items = actual.get("items", unconstrained)
