@@ -39,6 +39,20 @@ def chain() -> CircuitSpec:
 
 
 class TestCircuitPersistence:
+    @pytest.mark.parametrize("save_dir", [Path("project"), Path("alias/..")])
+    def test_save_through_project_path(self, chain, tmp_path: Path, monkeypatch, save_dir):
+        monkeypatch.chdir(tmp_path)
+        project = Path("project")
+        child = project / "child"
+        child.mkdir(parents=True)
+        Path("alias").symlink_to(child, target_is_directory=True)
+        save_circuit_spec(chain, project)
+
+        updated = add_edge(chain, "end", "start")
+        save_circuit_spec(updated, save_dir)
+        assert load_circuit_spec(project) == updated
+        assert load_circuit_spec(save_dir) == updated
+
     def test_interrupted_save(self, chain, project_dir: Path, monkeypatch):
         save_circuit_spec(chain, project_dir)
         path = project_dir / BATON_DIR / CIRCUIT_FILE

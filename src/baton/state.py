@@ -43,7 +43,7 @@ def load_state(project_dir: str | Path) -> CircuitState | None:
 
 def save_circuit_spec(circuit: CircuitSpec, project_dir: str | Path) -> None:
     """Save the running CircuitSpec to .baton/circuit.json for dry-run comparison."""
-    d = ensure_baton_dir(project_dir)
+    d = ensure_baton_dir(project_dir).resolve()
     path = d / CIRCUIT_FILE
     # Keep the previous snapshot readable until the new file is closed.
     f = NamedTemporaryFile(mode="w", dir=d, delete=False)
