@@ -1,0 +1,245 @@
+"""Offline export and reapplication of unchanged running circuits."""
+
+from __future__ import annotations
+
+import json
+import random
+import time
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+
+import pytest
+import yaml
+
+from baton import cli, lifecycle
+from baton.audit_sidecar import AuditSidecar
+from baton.config import CONFIG_FILENAME, load_circuit_config
+from baton.lifecycle import LifecycleManager, _compute_convergence_actions
+from baton.routing import ab_split, header_route
+from baton.state import BATON_DIR, CIRCUIT_FILE, STATE_FILE, load_circuit_spec, load_state
+from baton.tracing import NullExporter
+
+EXPORTS = ("stdout", "file", "in_place")
+ACTIONS = (*EXPORTS, "preview", "apply", "twice", "fresh", "show",
+           "missing", "bad_port", "interrupt", "parallel")
+WEIGHTS = (12, 12, 6, 10, 12, 7, 10, 6, 5, 5, 7, 8)
+
+
+def _run_now(coro):
+    """Drive synchronous offline operations without opening event loop sockets."""
+    try:
+        coro.send(None)
+    except StopIteration as done:
+        return done.value
+    finally:
+        coro.close()
+    raise AssertionError("Unexpected asynchronous wait")
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    async def start(self):
+        """Leave listeners unbound."""
+
+    for server in (lifecycle.Adapter, lifecycle.AdapterControlServer, AuditSidecar):
+        monkeypatch.setattr(server, "start", start)
+    monkeypatch.setattr(lifecycle, "create_span_exporter", lambda *a, **kw: NullExporter())
+    monkeypatch.setattr(cli.asyncio, "run", _run_now)
+
+
+def _start(directory, seed):
+    node = {"name": "n", "port": 8001}
+    data = {"name": "grid", "nodes": [node]}
+    variant = seed % 8
+    if variant == 1:
+        node["management_port"] = 9999
+    elif variant == 2:
+        node["telemetry"] = {"classes": [{"match": "GET /p", "class": "read"}]}
+    elif variant == 3:
+        data["observability"] = {"otlp_enabled": False}
+    elif variant == 4:
+        data["audit_channel"] = {"port": 9123}
+    elif variant == 5:
+        data["nodes"].append({"name": "m", "port": 8002, "proxy_mode": "tcp"})
+        data["edges"] = [{"source": "n", "target": "m", "policy": {"retries": 2}}]
+
+    (directory / CONFIG_FILENAME).write_text(yaml.safe_dump(data))
+    config = load_circuit_config(directory)
+    manager = LifecycleManager(directory)
+    _run_now(manager.apply(config))
+    if variant in (6, 7):
+        if variant == 6:
+            route = ab_split("127.0.0.1", 8101, 8102, pct_a=seed % 101)
+            manager.set_routing("n", route)
+            manager.lock_routing("n")
+            route = route.model_copy(update={"locked": True})
+        else:
+            route = header_route(
+                [("a", "127.0.0.1", 8101), ("b", "127.0.0.1", 8102)],
+                "X-Group", [("2", "b")], "a",
+            )
+            manager.set_routing("n", route)
+        config = config.model_copy(update={"routing": {"n": route}})
+    return manager, config
+
+
+def _command(directory, capsys, *args, expected=0):
+    capsys.readouterr()
+    result = cli.main([*args, "--dir", str(directory)])
+    captured = capsys.readouterr()
+    assert result == expected, (args, captured.err)
+    return captured.out
+
+
+def _export(directory, capsys, action):
+    path = directory / CONFIG_FILENAME
+    before = path.read_bytes()
+    if action == "stdout":
+        output = _command(directory, capsys, "export")
+        assert path.read_bytes() == before
+        path.write_text(output)
+    else:
+        target = directory / "copy.yaml" if action == "file" else path
+        _command(directory, capsys, "export", "--output", str(target))
+        if action == "file":
+            assert path.read_bytes() == before
+            target.replace(path)
+
+
+def _plan(directory):
+    config = load_circuit_config(directory)
+    return _compute_convergence_actions(
+        config, config.to_circuit_spec(), load_state(directory), load_circuit_spec(directory),
+    )
+
+
+def _fresh_plan(directory):
+    """Stop the real CLI after planning, before executing any action."""
+    class Planned(Exception):
+        pass
+
+    def observe(*args, **kwargs):
+        raise Planned(_compute_convergence_actions(*args, **kwargs))
+
+    with patch.object(lifecycle, "_compute_convergence_actions", observe):
+        with pytest.raises(Planned) as result:
+            cli.main(["apply", "--dir", str(directory)])
+    return result.value.args[0]
+
+
+def _invalid(directory, capsys, action):
+    path = directory / CONFIG_FILENAME
+    if action == "missing":
+        _command(directory / "absent", capsys, "export", "--output", str(path), expected=1)
+    elif action == "bad_port":
+        bad = directory / "invalid"
+        bad.mkdir(exist_ok=True)
+        invalid = bad / CONFIG_FILENAME
+        invalid.write_text("nodes: [{name: n, port: 65536}]\n")
+        before = invalid.read_bytes()
+        _command(bad, capsys, "apply", "--dry-run", expected=1)
+        assert invalid.read_bytes() == before
+    else:
+        assert action == "interrupt"
+        with patch.object(cli, "load_state", side_effect=KeyboardInterrupt):
+            _command(directory, capsys, "export", "--output", str(path), expected=130)
+
+
+@pytest.mark.parametrize("action", ["missing", "bad_port", "interrupt"])
+def test_failed_operation_preserves_project(project_dir, capsys, action):
+    _start(project_dir, 6)
+    before = {p: p.read_bytes() for p in project_dir.rglob("*") if p.is_file()}
+    _invalid(project_dir, capsys, action)
+    for path, content in before.items():
+        assert path.read_bytes() == content
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3, 4], ids=["management", "telemetry", "otlp", "audit"])
+def test_export_preserves_settings(project_dir, capsys, seed):
+    _, expected = _start(project_dir, seed)
+    _export(project_dir, capsys, "stdout")
+    assert load_circuit_config(project_dir) == expected
+
+
+def test_fresh_apply_agrees_with_preview(project_dir, capsys):
+    _start(project_dir, 0)
+    _export(project_dir, capsys, "in_place")
+    assert "No changes needed" in _command(project_dir, capsys, "apply", "--dry-run")
+    assert _fresh_plan(project_dir) == []
+
+
+def test_reapply_preserves_explicit_management_port(project_dir, capsys):
+    manager, expected = _start(project_dir, 1)
+    adapter = manager.adapters["n"]
+    _export(project_dir, capsys, "file")
+    for _ in range(2):
+        _run_now(manager.apply(load_circuit_config(project_dir)))
+        assert manager.adapters["n"] is adapter
+        assert load_circuit_spec(project_dir) == expected.to_circuit_spec()
+        assert adapter.node.management_port == 9999
+
+
+def _exercise(directory, capsys, manager, action, pool):
+    path = directory / CONFIG_FILENAME
+    before = path.read_bytes()
+    state = directory / BATON_DIR / STATE_FILE
+    circuit = directory / BATON_DIR / CIRCUIT_FILE
+    saved = state.read_bytes(), circuit.read_bytes()
+    if action in EXPORTS:
+        _export(directory, capsys, action)
+    elif action in ("preview", "fresh"):
+        assert "No changes needed" in _command(directory, capsys, "apply", "--dry-run")
+        if action == "fresh":
+            assert _fresh_plan(directory) == []
+    elif action in ("apply", "twice"):
+        for _ in range(2 if action == "twice" else 1):
+            assert _plan(directory) == []
+            assert _run_now(manager.apply(load_circuit_config(directory))) is manager.state
+    elif action == "show":
+        output = _command(directory, capsys, "route", "show", "n")
+        route = load_state(directory).adapters["n"].routing_config
+        if route is None:
+            assert "single backend" in output
+        else:
+            assert json.loads(output) == route
+    elif action == "parallel":
+        assert list(pool.map(_plan, [directory, directory])) == [[], []]
+    else:
+        _invalid(directory, capsys, action)
+
+    if action not in EXPORTS:
+        assert path.read_bytes() == before
+    if action not in ("apply", "twice"):
+        assert (state.read_bytes(), circuit.read_bytes()) == saved
+
+
+def test_export_reapply_sequences(project_dir, capsys):
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for seed in range(10):
+            directory = project_dir / str(seed)
+            directory.mkdir()
+            manager, expected = _start(directory, seed)
+            adapters = dict(manager.adapters)
+            original = load_state(directory).model_dump(exclude={"updated_at"})
+            rng = random.Random(seed)
+            actions = rng.choices(EXPORTS, WEIGHTS[:3]) + rng.choices(ACTIONS, WEIGHTS, k=49)
+            for step, action in enumerate(actions, 1):
+                _exercise(directory, capsys, manager, action, pool)
+                context = seed, step, action
+                assert load_circuit_config(directory) == expected, context
+                assert load_circuit_spec(directory) == expected.to_circuit_spec(), context
+                state = load_state(directory)
+                assert state.model_dump(exclude={"updated_at"}) == original, context
+                assert manager.state == state, context
+                assert manager.adapters.keys() == adapters.keys(), context
+                assert manager._audit_sidecar.port == expected.audit_channel.port, context
+                for node in expected.nodes:
+                    adapter = adapters[node.name]
+                    assert manager.adapters[node.name] is adapter, context
+                    assert adapter.node == node, context
+                    assert adapter.routing == expected.routing.get(node.name), context
+                    telemetry = expected.node_telemetry.get(node.name)
+                    assert adapter._telemetry_rules == (telemetry.classes if telemetry else [])
+                assert _plan(directory) == [], context
+    assert time.monotonic() - started < 30

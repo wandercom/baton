@@ -43,6 +43,7 @@ from baton.schemas import (
     TelemetryClassRule,
     TLSConfig,
     TLSMode,
+    management_port_for,
 )
 
 CONFIG_FILENAME = "baton.yaml"
@@ -455,6 +456,8 @@ def _serialize_circuit_config(config: CircuitConfig) -> dict:
         data["nodes"] = []
         for n in config.nodes:
             nd: dict = {"name": n.name, "port": n.port}
+            if n.management_port != management_port_for(n.port):
+                nd["management_port"] = n.management_port
             if n.host != "127.0.0.1":
                 nd["host"] = n.host
             if n.proxy_mode != "http":

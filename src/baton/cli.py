@@ -2011,6 +2011,10 @@ async def _cmd_apply(args: argparse.Namespace) -> int:
     mgr = LifecycleManager(project_dir)
     state = await mgr.apply(config, adapter_host=args.adapter_host)
 
+    if config.deploy.provider == "local" and state.adapters and not mgr.adapters:
+        print("No changes needed. Circuit is already converged.")
+        return 0
+
     # Wire mock backends for nodes without live services
     mock_server = None
     circuit = config.to_circuit_spec()
@@ -2075,18 +2079,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
             if adapter.routing_config is not None:
                 routing[name] = RC(**adapter.routing_config)
 
-    # Build new config with runtime routing
-    from baton.schemas import CircuitConfig as CC
-    exported = CC(
-        name=config.name,
-        version=config.version,
-        nodes=list(config.nodes),
-        edges=list(config.edges),
-        routing=routing,
-        deploy=config.deploy,
-        security=config.security,
-    )
-
+    exported = config.model_copy(update={"routing": routing})
     data = _serialize_circuit_config(exported)
     output = _yaml.dump(data, default_flow_style=False, sort_keys=False)
 

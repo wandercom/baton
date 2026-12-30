@@ -29,7 +29,7 @@ from baton.schemas import (
     ServiceSlot,
     service_port_for,
 )
-from baton.state import ensure_baton_dir, load_state, save_circuit_spec, save_state
+from baton.state import ensure_baton_dir, load_circuit_spec, load_state, save_circuit_spec, save_state
 from baton.tracing import SpanExporter, create_span_exporter
 
 logger = logging.getLogger(__name__)
@@ -742,7 +742,17 @@ class LifecycleManager:
         current_state = load_state(self.project_dir)
         desired_spec = config.to_circuit_spec()
 
-        actions = _compute_convergence_actions(config, desired_spec, current_state, self._circuit)
+        current_circuit = self._circuit
+        if current_circuit is None and current_state and current_state.adapters:
+            current_circuit = load_circuit_spec(self.project_dir)
+
+        actions = _compute_convergence_actions(config, desired_spec, current_state, current_circuit)
+        if self._circuit is None and current_circuit is not None and current_state is not None:
+            if not actions and current_circuit == desired_spec:
+                self._state = current_state
+                return current_state
+            # A fresh manager has no local adapters to update incrementally.
+            actions = [("boot", {})]
 
         for action_type, data in actions:
             if action_type == "boot":
