@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import json
 import logging
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from baton.adapter import Adapter
 from baton.schemas import SignalRecord
-from baton.state import append_jsonl, read_jsonl
+from baton.state import BATON_DIR, append_jsonl, read_jsonl
 
 logger = logging.getLogger(__name__)
 
@@ -180,7 +182,40 @@ class SignalAggregator:
         last_n: int | None = None,
     ) -> list[dict]:
         """Read from .baton/signals.jsonl."""
-        records = read_jsonl(project_dir, SIGNALS_FILE, last_n=last_n)
-        if node:
-            records = [r for r in records if r.get("node_name") == node]
-        return records
+        if not node:
+            return read_jsonl(project_dir, SIGNALS_FILE, last_n=last_n)
+
+        if last_n is not None and last_n > 0:
+            # Keep only the latest matching records, even for a large history.
+            path = Path(project_dir) / BATON_DIR / SIGNALS_FILE
+            if not path.exists():
+                return []
+            matches: collections.deque[dict] = collections.deque(
+                maxlen=min(last_n, sys.maxsize)
+            )
+            decode_error: ValueError | None = None
+            line_number = error_line = 0
+            with open(path) as f:
+                for line_number, line in enumerate(f, start=1):
+                    line = line.strip()
+                    if line:
+                        try:
+                            record = json.loads(line)
+                        except ValueError as exc:
+                            # Search back only as far as the latest damaged row.
+                            error_line = line_number
+                            decode_error = exc
+                            matches.clear()
+                            continue
+                        if isinstance(record, dict) and record.get("node_name") == node:
+                            matches.append(record)
+            # Preserve errors within the last N physical lines, as read_jsonl does.
+            if decode_error is not None and line_number - error_line < last_n:
+                raise decode_error
+            return list(matches)
+
+        records = read_jsonl(project_dir, SIGNALS_FILE)
+        records = [
+            r for r in records if isinstance(r, dict) and r.get("node_name") == node
+        ]
+        return records[-last_n:] if last_n is not None else records

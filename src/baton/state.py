@@ -6,8 +6,9 @@ Manages the .baton/ directory: CircuitState as JSON, PID tracking.
 from __future__ import annotations
 
 import json
+import os
+import secrets
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 from baton.schemas import CircuitSpec, CircuitState
 
@@ -25,13 +26,20 @@ def ensure_baton_dir(project_dir: str | Path) -> Path:
 
 def save_state(state: CircuitState, project_dir: str | Path) -> None:
     """Save CircuitState to .baton/state.json."""
-    d = ensure_baton_dir(project_dir).resolve()
-    path = d / STATE_FILE
-    # Keep the previous snapshot visible until the new file is complete.
-    with NamedTemporaryFile("w", dir=d, delete_on_close=False) as f:
-        json.dump(state.model_dump(), f, indent=2)
-        f.close()
-        Path(f.name).replace(path)
+    path = ensure_baton_dir(project_dir) / STATE_FILE
+    if path.is_symlink():
+        path = path.resolve()
+
+    # Preserve relative paths and keep the temporary name shorter than state.json.
+    temp_path = path.with_name(f".{secrets.token_urlsafe(6)}")
+    fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(state.model_dump(), f, indent=2)
+        temp_path.replace(path)
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
 
 
 def load_state(project_dir: str | Path) -> CircuitState | None:
@@ -46,10 +54,21 @@ def load_state(project_dir: str | Path) -> CircuitState | None:
 
 def save_circuit_spec(circuit: CircuitSpec, project_dir: str | Path) -> None:
     """Save the running CircuitSpec to .baton/circuit.json for dry-run comparison."""
-    d = ensure_baton_dir(project_dir)
-    path = d / CIRCUIT_FILE
-    with open(path, "w") as f:
-        json.dump(circuit.model_dump(), f, indent=2)
+    path = ensure_baton_dir(project_dir) / CIRCUIT_FILE
+    if path.is_symlink():
+        path = path.resolve()
+
+    # Stage beside the target without expanding long relative paths or folding "..".
+    # One dot and 11 URL-safe characters fit in the same space as circuit.json.
+    temp_path = path.with_name(f".{secrets.token_urlsafe(8)}")
+    fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(circuit.model_dump(), f, indent=2)
+        temp_path.replace(path)
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
 
 
 def load_circuit_spec(project_dir: str | Path) -> CircuitSpec | None:
@@ -81,6 +100,8 @@ def read_jsonl(
     project_dir: str | Path, filename: str, last_n: int | None = None
 ) -> list[dict]:
     """Read JSONL file, optionally last N lines."""
+    if last_n == 0:
+        return []
     path = Path(project_dir) / BATON_DIR / filename
     if not path.exists():
         return []
