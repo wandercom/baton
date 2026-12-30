@@ -200,10 +200,13 @@ class Custodian:
         """Main monitoring loop."""
         self._running = True
         logger.info("Custodian started")
-        while self._running:
-            await self._check_all()
-            await asyncio.sleep(self._poll_interval)
-        logger.info("Custodian stopped")
+        try:
+            while self._running:
+                await self._check_all()
+                await asyncio.sleep(self._poll_interval)
+        finally:
+            self._running = False
+            logger.info("Custodian stopped")
 
     def stop(self) -> None:
         self._running = False

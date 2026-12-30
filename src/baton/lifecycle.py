@@ -212,7 +212,10 @@ class LifecycleManager:
 
         logger.info("Circuit is down")
 
-    async def slot(self, node_name: str, command: str, env: dict[str, str] | None = None, validate: bool = True, force: bool = False) -> None:
+    async def slot(
+        self, node_name: str, command: str, env: dict[str, str] | None = None,
+        validate: bool = True, force: bool = False, *, restart: bool = False,
+    ) -> None:
         """Slot a live service into a node's adapter.
 
         Starts the service process, waits for it to be ready,
@@ -268,6 +271,7 @@ class LifecycleManager:
         info = await self._process_mgr.start(
             node_name, command, env=env,
             log_handler=self._log_collector.handler if self._log_collector else None,
+            start_first=restart,
         )
 
         # Wait briefly for the service to start
@@ -702,7 +706,7 @@ class LifecycleManager:
         if self._state and node_name in self._state.adapters:
             service = self._state.adapters[node_name].service
             if service.command and not service.is_mock:
-                await self.slot(node_name, service.command)
+                await self.slot(node_name, service.command, restart=True)
 
     async def _apply_via_provider(self, config: CircuitConfig) -> CircuitState:
         """Delegate apply to a deployment provider (non-local)."""
