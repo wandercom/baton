@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from baton.circuit import add_edge, add_node, remove_edge, remove_node, set_contract
-from baton.config import CONFIG_FILENAME, load_circuit, load_circuit_config, save_circuit, save_circuit_config, _serialize_circuit_config
+from baton.config import CONFIG_FILENAME, load_circuit, load_circuit_config, save_circuit, save_circuit_config, _serialize_circuit_config, _write_yaml
 from baton.schemas import AdapterState, CircuitSpec, CollapseLevel, NodeStatus, ServiceSlot, service_port_for
 from baton.state import ensure_baton_dir, load_circuit_spec, load_state, save_state
 
@@ -1942,7 +1942,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 def _cmd_apply_dry_run(args: argparse.Namespace) -> int:
     """Show what baton apply would do without actually doing it."""
-    from baton.lifecycle import _compute_convergence_actions
+    from baton.lifecycle import _can_reuse, _compute_convergence_actions, _runtime_digest
 
     project_dir = Path(args.dir)
     config = load_circuit_config(project_dir)
@@ -1953,6 +1953,10 @@ def _cmd_apply_dry_run(args: argparse.Namespace) -> int:
     current_circuit = load_circuit_spec(project_dir)
 
     actions = _compute_convergence_actions(config, desired, current_state, current_circuit)
+    if not actions and config.deploy.provider == "local" and current_state and current_circuit:
+        digest = _runtime_digest(config, args.adapter_host, args.mock_host)
+        if not _can_reuse(current_state, current_circuit, desired, digest):
+            actions = [("boot", {})]
 
     if not actions:
         print("No changes needed. Circuit is already converged.")
@@ -2009,7 +2013,13 @@ async def _cmd_apply(args: argparse.Namespace) -> int:
         print(f"Note: TLS mode is '{config.security.tls.mode}'", file=sys.stderr)
 
     mgr = LifecycleManager(project_dir)
-    state = await mgr.apply(config, adapter_host=args.adapter_host)
+    state = await mgr.apply(
+        config, adapter_host=args.adapter_host, mock_host=args.mock_host, defer_ready=True,
+    )
+
+    if config.deploy.provider == "local" and state.adapters and not mgr.adapters:
+        print("No changes needed. Circuit is already converged.")
+        return 0
 
     # Wire mock backends for nodes without live services
     mock_server = None
@@ -2031,6 +2041,9 @@ async def _cmd_apply(args: argparse.Namespace) -> int:
                 if state.adapters.get(node_name):
                     state.adapters[node_name].status = NodeStatus.ACTIVE
 
+    if config.deploy.provider == "local":
+        mgr.mark_ready()
+
     print(f"Circuit '{config.name}' applied ({len(state.adapters)} nodes)")
 
     # Only block on Ctrl+C for local provider
@@ -2045,6 +2058,7 @@ async def _cmd_apply(args: argparse.Namespace) -> int:
         except asyncio.CancelledError:
             pass
         finally:
+            mgr.mark_stopping()
             if mock_server:
                 await mock_server.stop()
             await mgr.down()
@@ -2075,26 +2089,14 @@ def _cmd_export(args: argparse.Namespace) -> int:
             if adapter.routing_config is not None:
                 routing[name] = RC(**adapter.routing_config)
 
-    # Build new config with runtime routing
-    from baton.schemas import CircuitConfig as CC
-    exported = CC(
-        name=config.name,
-        version=config.version,
-        nodes=list(config.nodes),
-        edges=list(config.edges),
-        routing=routing,
-        deploy=config.deploy,
-        security=config.security,
-    )
-
+    exported = config.model_copy(update={"routing": routing})
     data = _serialize_circuit_config(exported)
-    output = _yaml.dump(data, default_flow_style=False, sort_keys=False)
 
     if args.output:
-        Path(args.output).write_text(output)
+        _write_yaml(Path(args.output), data)
         print(f"Exported to {args.output}")
     else:
-        print(output, end="")
+        print(_yaml.dump(data, default_flow_style=False, sort_keys=False), end="")
 
     return 0
 

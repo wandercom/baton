@@ -43,6 +43,7 @@ from baton.schemas import (
     TelemetryClassRule,
     TLSConfig,
     TLSMode,
+    management_port_for,
 )
 
 CONFIG_FILENAME = "baton.yaml"
@@ -68,7 +69,11 @@ def load_circuit(project_dir: str | Path) -> CircuitSpec:
 def save_circuit(circuit: CircuitSpec, project_dir: str | Path) -> None:
     """Save CircuitSpec to baton.yaml in the given directory."""
     path = Path(project_dir) / CONFIG_FILENAME
-    data = _serialize_circuit(circuit)
+    _write_yaml(path, _serialize_circuit(circuit))
+
+
+def _write_yaml(path: Path, data: dict) -> None:
+    """Replace YAML only after the complete document has been written."""
     try:
         mode = stat.S_IMODE(path.stat().st_mode)
     except FileNotFoundError:
@@ -455,6 +460,8 @@ def _serialize_circuit_config(config: CircuitConfig) -> dict:
         data["nodes"] = []
         for n in config.nodes:
             nd: dict = {"name": n.name, "port": n.port}
+            if n.management_port != management_port_for(n.port):
+                nd["management_port"] = n.management_port
             if n.host != "127.0.0.1":
                 nd["host"] = n.host
             if n.proxy_mode != "http":
@@ -636,7 +643,8 @@ def _serialize_observability(obs: ObservabilityConfig) -> dict:
     if obs.otlp_endpoints is not None:
         # Only serialize if not just the synthesized default
         is_default = (
-            len(obs.otlp_endpoints) == 1
+            obs.otlp_enabled
+            and len(obs.otlp_endpoints) == 1
             and obs.otlp_endpoints[0].name == "default"
             and obs.otlp_endpoints[0].endpoint == "localhost:4317"
             and obs.otlp_endpoints[0].protocol == "grpc"
@@ -656,7 +664,7 @@ def _serialize_observability(obs: ObservabilityConfig) -> dict:
 
 def _serialize_node_telemetry(tel: NodeTelemetryConfig) -> dict:
     """Serialize NodeTelemetryConfig."""
-    d: dict = {}
+    d: dict = {"classes": []}
     if tel.classes:
         classes = []
         for c in tel.classes:

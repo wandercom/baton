@@ -29,7 +29,7 @@ from baton.schemas import (
     ServiceSlot,
     service_port_for,
 )
-from baton.state import ensure_baton_dir, load_state, save_circuit_spec, save_state
+from baton.state import ensure_baton_dir, load_circuit_spec, load_state, save_circuit_spec, save_state
 from baton.tracing import SpanExporter, create_span_exporter
 
 logger = logging.getLogger(__name__)
@@ -79,6 +79,7 @@ class LifecycleManager:
     def __init__(self, project_dir: str | Path):
         self.project_dir = Path(project_dir)
         self._adapters: dict[str, Adapter] = {}
+        self._pending_runtime_digest = ""
         self._controls: dict[str, AdapterControlServer] = {}
         self._process_mgr = ProcessManager()
         self._circuit: CircuitSpec | None = None
@@ -154,8 +155,15 @@ class LifecycleManager:
         logger.info(f"Circuit '{self._circuit.name}' is up with {len(self._adapters)} nodes")
         return self._state
 
+    def mark_stopping(self) -> None:
+        """Prevent reuse while mock backends and adapters are shutting down."""
+        if self._state and self._state.runtime_digest:
+            self._state.runtime_digest = ""
+            save_state(self._state, self.project_dir)
+
     async def down(self) -> None:
         """Tear down the circuit: stop all adapters and processes."""
+        self.mark_stopping()
         # Stop audit sidecar
         if self._audit_sidecar:
             await self._audit_sidecar.stop()
@@ -727,7 +735,10 @@ class LifecycleManager:
         save_state(state, self.project_dir)
         return state
 
-    async def apply(self, config: CircuitConfig, adapter_host: str = "127.0.0.1") -> CircuitState:
+    async def apply(
+        self, config: CircuitConfig, adapter_host: str = "127.0.0.1", mock_host: str = "127.0.0.1",
+        *, defer_ready: bool = False,
+    ) -> CircuitState:
         """Converge running state to match the declarative CircuitConfig.
 
         1. No running state -> boot circuit + apply routing
@@ -742,7 +753,18 @@ class LifecycleManager:
         current_state = load_state(self.project_dir)
         desired_spec = config.to_circuit_spec()
 
-        actions = _compute_convergence_actions(config, desired_spec, current_state, self._circuit)
+        runtime_digest = _runtime_digest(config, adapter_host, mock_host)
+        current_circuit = self._circuit
+        if current_circuit is None and current_state and current_state.adapters:
+            current_circuit = load_circuit_spec(self.project_dir)
+
+        actions = _compute_convergence_actions(config, desired_spec, current_state, current_circuit)
+        if self._circuit is None and current_circuit is not None and current_state is not None:
+            if not actions and _can_reuse(current_state, current_circuit, desired_spec, runtime_digest):
+                self._state = current_state
+                return current_state
+            # A fresh manager has no local adapters to update incrementally.
+            actions = [("boot", {})]
 
         for action_type, data in actions:
             if action_type == "boot":
@@ -793,7 +815,8 @@ class LifecycleManager:
                         node_name=node.name,
                         status=NodeStatus.LISTENING,
                     )
-                save_state(self._state, self.project_dir)
+                if not defer_ready:
+                    save_state(self._state, self.project_dir)
                 logger.info(f"Circuit '{desired_spec.name}' booted with {len(self._adapters)} nodes")
 
                 # Wire taint analysis if enabled
@@ -829,7 +852,7 @@ class LifecycleManager:
             elif action_type == "reboot":
                 # Topology changed -- tear down and reboot
                 await self.down()
-                return await self.apply(config)
+                return await self.apply(config, adapter_host, mock_host, defer_ready=defer_ready)
 
             elif action_type == "add_node":
                 node = data["node"]
@@ -920,6 +943,10 @@ class LifecycleManager:
 
         # Apply routing from config
         if actions and actions[0][0] == "boot":
+            if defer_ready:
+                self._pending_runtime_digest = runtime_digest
+            else:
+                self._state.runtime_digest = runtime_digest
             for node_name, routing_config in config.routing.items():
                 adapter = self._adapters.get(node_name)
                 if adapter:
@@ -929,6 +956,9 @@ class LifecycleManager:
 
         # Update circuit to desired spec after processing all actions
         self._circuit = desired_spec
+        if self._pending_runtime_digest:
+            # Keep the previous project intact until mock startup succeeds.
+            return self._state
         save_circuit_spec(desired_spec, self.project_dir)
 
         if self._state:
@@ -936,6 +966,15 @@ class LifecycleManager:
             save_state(self._state, self.project_dir)
 
         return self._state
+
+    def mark_ready(self) -> None:
+        """Allow fresh applies to reuse this boot once mock backends are wired."""
+        if self._state and self._circuit and self._pending_runtime_digest:
+            save_circuit_spec(self._circuit, self.project_dir)
+            self._state.updated_at = _now_iso()
+            self._state.runtime_digest = self._pending_runtime_digest
+            save_state(self._state, self.project_dir)
+            self._pending_runtime_digest = ""
 
     def _compute_collapse_level(self) -> CollapseLevel:
         if not self._state or not self._circuit:
@@ -1038,6 +1077,36 @@ class LifecycleManager:
             f"Seeded {len(canaries)} canary data points for [{node_name}] "
             f"(boundary: {sorted(allowed)})"
         )
+
+
+def _runtime_digest(config: CircuitConfig, adapter_host: str, mock_host: str) -> str:
+    """Track boot settings without persisting sensitive configuration values."""
+    import hashlib
+    import json
+
+    settings = config.model_dump(mode="json", exclude={"name", "version", "nodes", "edges", "routing"})
+    settings.update(adapter_host=adapter_host, mock_host=mock_host)
+    return hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
+
+
+def _can_reuse(
+    state: CircuitState, current: CircuitSpec, desired: CircuitSpec, runtime_digest: str,
+) -> bool:
+    """Saved topology alone does not establish that its owner is still serving."""
+    import os
+
+    if current != desired or state.runtime_digest != runtime_digest:
+        return False
+    if state.owner_pid <= 0 or set(state.adapters) != {n.name for n in desired.nodes}:
+        return False
+    try:
+        os.kill(state.owner_pid, 0)
+    except (ProcessLookupError, OverflowError):
+        return False
+    except PermissionError:
+        # The process exists but belongs to another user.
+        return True
+    return True
 
 
 def _compute_convergence_actions(
