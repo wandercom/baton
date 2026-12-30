@@ -81,8 +81,8 @@ async def overlap(directory, order):
     async def unslot(name):
         return await cli._cmd_unslot(Namespace(dir=directory, node=name, remote=None))
 
-    with patch.object(cli, "_control_post", respond), asyncio.timeout(2):
-        async with asyncio.TaskGroup() as group:
+    with patch.object(cli, "_control_post", respond):
+        async with asyncio.timeout(2), asyncio.TaskGroup() as group:
             tasks = {name: group.create_task(unslot(name)) for name in "ab"}
             assert await tasks[first] == 0
             check_snapshot(directory, snapshot(second))
