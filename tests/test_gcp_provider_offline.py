@@ -213,8 +213,14 @@ def test_deploy_waits_for_neighbor_update(
         if blocked:
             assert not deploy.done()
             for _ in range(turns):
-                await asyncio.sleep(0)
+                checkpoint = asyncio.Event()
+                asyncio.get_running_loop().call_soon(checkpoint.set)
+                await checkpoint.wait()
                 assert not deploy.done()
+            # Watch for an early return even if deploy yields to a short timer.
+            # Unlike wait_for, wait leaves the pending deployment running.
+            done, _ = await asyncio.wait({deploy}, timeout=0.1)
+            assert not done, "deploy returned while the neighbor update was blocked"
             release.set()
         state, finished_at_return = await asyncio.wait_for(deploy, timeout=1)
         assert finished_at_return
