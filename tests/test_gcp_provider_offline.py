@@ -1,0 +1,185 @@
+"""Exercise Cloud Run requests and responses without cloud or asyncio plugins."""
+
+import asyncio
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, call
+
+import pytest
+
+from baton.providers.gcp import GCPProvider, _service_id
+from baton.schemas import (
+    CircuitSpec,
+    CollapseLevel,
+    DeploymentTarget,
+    EdgeSpec,
+    NodeSpec,
+    NodeStatus,
+)
+
+PARENT = "projects/demo-project/locations/us-central1"
+API = f"{PARENT}/services/test-ns-demo-app-api"
+WORKER = f"{PARENT}/services/test-ns-demo-app-job-worker"
+API_URL = "https://api.example.invalid"
+WORKER_URL = "https://worker.example.invalid"
+
+
+@pytest.fixture
+def circuit():
+    return CircuitSpec(
+        name="Demo_App",
+        nodes=[
+            NodeSpec(name="api", port=9080, metadata={"service_dir": "api"}),
+            NodeSpec(name="job-worker", port=9081, metadata={"service_dir": "jobs"}),
+        ],
+        edges=[EdgeSpec(source="api", target="job-worker")],
+    )
+
+
+@pytest.fixture
+def target():
+    return DeploymentTarget(
+        provider="gcp", namespace="Test_NS", config={"project": "demo-project"}
+    )
+
+
+def operation(uri=""):
+    return SimpleNamespace(result=AsyncMock(return_value=SimpleNamespace(uri=uri)))
+
+
+@pytest.fixture
+def client(monkeypatch):
+    client = AsyncMock()
+    client.create_service.side_effect = [operation(API_URL), operation(WORKER_URL)]
+    client.update_service.return_value = operation()
+    run_v2 = SimpleNamespace(
+        ServicesAsyncClient=lambda: client,
+        Service=SimpleNamespace,
+        RevisionTemplate=SimpleNamespace,
+        Container=SimpleNamespace,
+        ContainerPort=SimpleNamespace,
+        EnvVar=SimpleNamespace,
+    )
+    policy = SimpleNamespace(Policy=SimpleNamespace, Binding=SimpleNamespace)
+    monkeypatch.setitem(sys.modules, "google.cloud", SimpleNamespace(run_v2=run_v2))
+    monkeypatch.setitem(sys.modules, "google.iam.v1", SimpleNamespace(policy_pb2=policy))
+    return client
+
+
+def test_service_id_normalizes_each_part():
+    assert _service_id("Demo_App", "Job_Worker", "Test_NS") == "test-ns-demo-app-job-worker"
+    assert _service_id("Demo_App", "Job_Worker", "") == "demo-app-job-worker"
+
+
+@pytest.mark.parametrize("method", ["deploy", "teardown", "status"])
+def test_project_required(client, circuit, method):
+    with pytest.raises(ValueError, match="project"):
+        asyncio.run(getattr(GCPProvider(), method)(circuit, DeploymentTarget(provider="gcp")))
+
+
+def test_build_create_and_wire_services(client, circuit, target, monkeypatch):
+    builder = AsyncMock()
+    monkeypatch.setattr("baton.image.ImageBuilder", lambda *args, **kwargs: builder)
+    target = target.model_copy(update={"config": {**target.config, "build": "true"}})
+    state = asyncio.run(GCPProvider().deploy(circuit, target))
+
+    api_tag = "gcr.io/demo-project/Demo_App-api:latest"
+    worker_tag = "gcr.io/demo-project/Demo_App-job-worker:latest"
+    assert builder.build.await_args_list == [
+        call("api", "api", tag=api_tag),
+        call("job-worker", "jobs", tag=worker_tag),
+    ]
+    assert builder.push.await_args_list == [call(api_tag), call(worker_tag)]
+    assert state.live_nodes == ["api", "job-worker"]
+    assert all(state.adapters[n].status == NodeStatus.ACTIVE for n in state.live_nodes)
+
+    api, worker = client.create_service.await_args_list
+    for request, name, tag in [(api, API, api_tag), (worker, WORKER, worker_tag)]:
+        assert request.kwargs["parent"] == PARENT
+        assert request.kwargs["service_id"] == name.rsplit("/", 1)[1]
+        container, = request.kwargs["service"].template.containers
+        assert container.image == tag
+        assert [port.container_port for port in container.ports] == [8080]
+
+    update, = client.update_service.await_args_list
+    service = update.kwargs["service"]
+    assert service.name == API
+    container, = service.template.containers
+    assert container.image == api_tag
+    assert [port.container_port for port in container.ports] == [8080]
+    assert {var.name: var.value for var in container.env} == {
+        "BATON_NODE_NAME": "api",
+        "BATON_JOB_WORKER_URL": WORKER_URL,
+    }
+
+
+def test_existing_worker_update_supplies_neighbor_url(client, circuit, target):
+    client.create_service.side_effect = [operation(API_URL), RuntimeError("Already Exists")]
+    client.update_service.side_effect = [operation(WORKER_URL), operation()]
+    state = asyncio.run(GCPProvider().deploy(circuit, target))
+
+    worker, api = [req.kwargs["service"] for req in client.update_service.await_args_list]
+    assert worker.name == WORKER
+    assert worker.template.containers[0].image == "gcr.io/demo-project/Demo_App-job-worker:latest"
+    assert api.name == API
+    env = {var.name: var.value for var in api.template.containers[0].env}
+    assert env["BATON_JOB_WORKER_URL"] == WORKER_URL
+    assert state.adapters["job-worker"].status == NodeStatus.ACTIVE
+    assert state.live_nodes == ["api", "job-worker"]
+
+
+def test_failed_worker_is_faulted_and_unroutable(client, circuit, target):
+    client.create_service.side_effect = [operation(API_URL), RuntimeError("quota exceeded")]
+    state = asyncio.run(GCPProvider().deploy(circuit, target))
+
+    assert state.adapters["job-worker"].status == NodeStatus.FAULTED
+    assert state.live_nodes == ["api"]
+    client.update_service.assert_not_awaited()
+
+
+def test_teardown_continues_after_error_and_clears_urls(client, circuit, target):
+    provider = GCPProvider()
+    asyncio.run(provider.deploy(circuit, target))
+    assert provider._service_urls == {"api": API_URL, "job-worker": WORKER_URL}
+    deleted = operation()
+    client.delete_service.side_effect = [RuntimeError("delete failed"), deleted]
+
+    asyncio.run(provider.teardown(circuit, target))
+
+    assert client.delete_service.await_args_list == [call(name=API), call(name=WORKER)]
+    deleted.result.assert_awaited_once_with()
+    assert provider._service_urls == {}
+
+
+def service_status(uri, routes, configurations):
+    return SimpleNamespace(
+        uri=uri,
+        conditions=[
+            SimpleNamespace(type_="RoutesReady", state=SimpleNamespace(value=routes)),
+            SimpleNamespace(type_="ConfigurationsReady", state=SimpleNamespace(value=configurations)),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "api, worker, live, level",
+    [
+        ((4, 4), (4, 4), ["api", "job-worker"], CollapseLevel.FULL_LIVE),
+        ((4, 4), (4, 2), ["api"], CollapseLevel.PARTIAL),
+        ((2, 4), (4, 4), ["job-worker"], CollapseLevel.PARTIAL),
+        ((2, 2), (2, 2), [], CollapseLevel.FULL_MOCK),
+    ],
+)
+def test_readiness_requires_both_conditions(client, circuit, target, api, worker, live, level):
+    client.get_service.side_effect = [
+        service_status(API_URL, *api),
+        service_status(WORKER_URL, *worker),
+    ]
+    state = asyncio.run(GCPProvider().status(circuit, target))
+
+    assert client.get_service.await_args_list == [call(name=API), call(name=WORKER)]
+    assert state.live_nodes == live
+    assert state.collapse_level == level
+    for node in circuit.nodes:
+        expected = NodeStatus.ACTIVE if node.name in live else NodeStatus.LISTENING
+        assert state.adapters[node.name].status == expected
