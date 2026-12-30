@@ -93,6 +93,8 @@ class TelemetryCollector:
         last_n: int | None = None,
     ) -> list[dict]:
         """Read back from JSONL. Optional filters."""
+        if last_n == 0:
+            return []
         records = read_jsonl(project_dir, METRICS_FILE, last_n=last_n)
         if node:
             filtered = []
