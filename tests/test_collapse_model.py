@@ -14,14 +14,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
 from baton import cli, lifecycle
 from baton.collapse import build_mock_server, compute_mock_backends
 from baton.config import save_circuit
-from baton.schemas import CircuitSpec, EdgeSpec, NodeRole, NodeSpec, service_port_for
+from baton.schemas import CircuitSpec, EdgeSpec, NodeRole, NodeSpec, NodeStatus, service_port_for
 from baton.state import load_state
 
 ODDS = {
@@ -141,10 +141,12 @@ def sink(data):
     async def drain():
         pass
 
-    return SimpleNamespace(write=data.extend, drain=drain, close=lambda: None)
+    return SimpleNamespace(write=data.extend, drain=drain, close=lambda: None, wait_closed=drain)
 
 
-def command(path, circuit, selected, *, cancel=False):
+def command(
+    path, circuit, selected, *, cancel=False, unavailable=None, fail_bind=False, during_run=None,
+):
     """Snapshot the running circuit before the shutdown save can mask stale state."""
     save_circuit(circuit, path)
     mgr = lifecycle.LifecycleManager(path)
@@ -157,14 +159,31 @@ def command(path, circuit, selected, *, cancel=False):
         adapter_host="127.0.0.1", mock_host="127.0.0.1",
     )
 
+    services = {}
+    for node in sorted(circuit.nodes, key=lambda n: n.port):
+        if node.name in live:
+            port = service_port_for(node.port)
+            if port in services:
+                port = service_port_for(node.port, 1)
+            services[port] = node.name
+
     async def listen(handler, host, port, **kwargs):
+        if fail_bind and port == service_port_for(55001):
+            raise OSError("second mock bind failed")
         assert port not in listeners
         listeners[port] = MemoryServer(handler)
         return listeners[port]
 
     async def connect(host, port):
-        result.connections.append((host, port))
-        response = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlive"
+        if unavailable == "refused" or host != "127.0.0.1" or port not in services:
+            raise ConnectionRefusedError(port)
+        if unavailable == "502":
+            return stream(b"HTTP/1.1 502 Bad Gateway\r\n\r\n"), sink(result.forwarded)
+        if hasattr(result, "saved"):
+            result.connections.append((host, port))
+        response = (
+            f"HTTP/1.1 200 OK\r\nX-Node: {services[port]}\r\nContent-Length: 4\r\n\r\nlive"
+        ).encode()
         return stream(response), sink(result.forwarded)
 
     async def observe(event):
@@ -189,6 +208,8 @@ def command(path, circuit, selected, *, cancel=False):
                 assert adapter.backend.host == "127.0.0.1"
                 assert adapter.backend.port == mocks[name].port
                 assert adapter.backend.port in listeners
+        if during_run:
+            await during_run(mgr)
         if cancel:
             raise asyncio.CancelledError
         return True
@@ -202,10 +223,22 @@ def command(path, circuit, selected, *, cancel=False):
         redirect_stdout(io.StringIO()) as log,
         redirect_stderr(io.StringIO()) as err,
     ):
+        if fail_bind:
+            with pytest.raises(OSError, match="second mock bind failed"):
+                asyncio.run(cli._cmd_collapse(args))
+            assert service_port_for(40000) in listeners
+            assert not mgr.adapters
+            assert all(server.closes == 1 for server in listeners.values())
+            return
         code = asyncio.run(cli._cmd_collapse(args))
 
     assert not mgr.adapters
     assert all(server.closes == 1 for server in listeners.values())
+    if unavailable:
+        assert code == 1
+        assert "unavailable" in err.getvalue()
+        assert "collapsed" not in log.getvalue()
+        return
     assert code == int(invalid)
     ports = {port for node in circuit.nodes for port in (node.port, node.management_port)}
     if invalid:
@@ -224,7 +257,8 @@ def command(path, circuit, selected, *, cancel=False):
 
 def check_live(result, circuit):
     assert set(result.responses) == result.live
-    for response in result.responses.values():
+    for name, response in result.responses.items():
+        assert f"X-Node: {name}\r\n".encode() in response
         assert response.startswith(b"HTTP/1.1 200")
         assert response.endswith(b"\r\n\r\nlive")
     assert result.forwarded.count(b"GET /value ") == len(result.live)
@@ -242,6 +276,10 @@ def check_live(result, circuit):
 def check_status(result):
     assert result.saved is not None
     assert set(result.saved.live_nodes) == result.live
+    assert set(result.saved.adapters) == set("ab")
+    for name, adapter in result.saved.adapters.items():
+        assert adapter.status == NodeStatus.ACTIVE
+        assert adapter.service.is_mock == (name not in result.live)
     assert result.saved.collapse_level == result.level
     assert f"State:   {result.level}" in result.status
     lines = [line for line in result.status if line.startswith("Live:")]
@@ -250,6 +288,66 @@ def check_status(result):
         assert set(lines[0].split(":", 1)[1].strip().split(", ")) == result.live
     else:
         assert not lines
+
+
+@pytest.mark.parametrize("name", ["a", "b"])
+def test_restore_running_targets_after_port_collision(project, name):
+    circuit = Model().change("55000")
+
+    async def exercise(mgr):
+        args = argparse.Namespace(dir=str(project), node=name, service_cmd="test", skip_validate=True)
+        adapter = mgr.adapters[name]
+        original = adapter.backend
+        assert mgr.adapters["a"].backend.port == 60001
+        assert mgr.adapters["b"].backend.port == 60000
+
+        async def post(host, port, path, payload):
+            assert port == adapter.node.management_port
+            assert path == "/backend"
+            return mgr._controls[name]._handle_set_backend(json.dumps(payload).encode())
+
+        with (
+            patch.object(cli, "_control_post", post),
+            patch.object(cli, "_owner_alive", return_value=True),
+            patch("baton.process.ProcessManager", autospec=True) as process,
+            patch.object(cli.socket, "socket") as sock,
+            patch.object(asyncio, "sleep", AsyncMock()),
+            patch.object(asyncio.Event, "wait", AsyncMock()),
+            patch.object(asyncio, "get_running_loop", return_value=Mock()),
+        ):
+            sock.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 30000)
+            process.return_value.start.return_value = SimpleNamespace(pid=123)
+            assert await cli._cmd_slot_attach(args, load_state(project)) == 0
+            assert adapter.backend == original
+            assert load_state(project).live_nodes == ["b"]
+            if name == "b":
+                assert await cli._cmd_unslot(args) == 1
+                assert adapter.backend == original
+                return
+            status, _ = await post(
+                "127.0.0.1", adapter.node.management_port, "/backend",
+                {"host": "127.0.0.1", "port": 30000},
+            )
+            assert status == 200
+            assert adapter.backend.port == 30000
+            assert await cli._cmd_unslot(args) == 0
+            assert adapter.backend == original
+
+    command(project, circuit, "b", during_run=exercise)
+
+
+def test_second_mock_bind_releases_all_listeners(project):
+    command(project, Model().change("none"), "", fail_bind=True)
+
+
+@pytest.mark.parametrize("failure", ["refused", "502"])
+def test_unreachable_live_backend_fails_startup(project, failure):
+    command(project, Model().change("b"), "b", unavailable=failure)
+
+
+def test_overlapping_live_ports_forward_to_distinct_services(project):
+    circuit = Model().change("55000")
+    check_live(command(project, circuit, "ab"), circuit)
 
 
 def test_selected_backend_forwards_http(project):

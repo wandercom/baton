@@ -124,6 +124,7 @@ class Adapter:
     def __init__(self, node: NodeSpec, record_signals: bool = True, ssl_context: "ssl.SSLContext | None" = None):
         self._node = node
         self._backend = BackendTarget()
+        self.mock_backend: BackendTarget | None = None
         self._routing: RoutingConfig | None = None
         self._server: asyncio.Server | None = None
         # Ingress nodes always record signals regardless of arg

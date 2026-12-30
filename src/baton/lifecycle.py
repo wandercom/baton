@@ -22,6 +22,7 @@ from baton.schemas import (
     CircuitState,
     CollapseLevel,
     EdgePolicy,
+    HealthVerdict,
     NodeRole,
     NodeStatus,
     RoutingConfig,
@@ -412,13 +413,21 @@ class LifecycleManager:
             detail=f"hot-swap command={command} pid={info.pid}",
         )
 
-    def configure_collapse(self, live: set[str], backends: dict[str, BackendTarget]) -> None:
+    async def configure_collapse(self, live: set[str], backends: dict[str, BackendTarget]) -> None:
         """Wire existing local services and mocks, then publish the running selection."""
         if not self._state:
             raise RuntimeError("Circuit is not running")
 
         for name, adapter in self._adapters.items():
             adapter.set_backend(backends[name])
+            if name in live:
+                check = await adapter.health_check()
+                if check.verdict != HealthVerdict.HEALTHY:
+                    raise ConnectionError(f"Live backend for '{name}' is unavailable: {check.detail}")
+            else:
+                adapter.mock_backend = backends[name]
+
+        for name in self._adapters:
             state = self._state.adapters[name]
             state.status = NodeStatus.ACTIVE
             state.service.is_mock = name not in live
