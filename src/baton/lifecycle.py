@@ -403,6 +403,9 @@ class LifecycleManager:
                     started_at=_now_iso(),
                 ),
             )
+            if node_name not in self._state.live_nodes:
+                self._state.live_nodes.append(node_name)
+            self._state.collapse_level = self._compute_collapse_level()
             self._state.updated_at = _now_iso()
             save_state(self._state, self.project_dir)
 

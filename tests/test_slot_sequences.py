@@ -12,7 +12,7 @@ from baton.adapter_control import AdapterControlServer
 from baton.cli import main
 from baton.config import load_circuit, save_circuit
 from baton.lifecycle import LifecycleManager
-from baton.schemas import CircuitSpec, CollapseLevel, EdgeSpec, NodeSpec, NodeStatus
+from baton.schemas import CircuitSpec, CollapseLevel, EdgeSpec, NodeSpec, NodeStatus, service_port_for
 from baton.state import load_state
 
 
@@ -47,6 +47,7 @@ async def board(tmp_path, monkeypatch, capsys):
         capsys.readouterr()
         assert main(["status", "--dir", str(tmp_path)]) == 0
         lines = capsys.readouterr().out.splitlines()
+        node_lines = lines[:lines.index("  Edges:")]
         assert load_circuit(tmp_path) == circuit
         assert manager._circuit == circuit
         assert stored is not None
@@ -62,7 +63,11 @@ async def board(tmp_path, monkeypatch, capsys):
             assert entry.service.command == expected.get(name, "")
             assert entry.service.pid == (manager._process_mgr.get_pid(name) or 0)
             assert (entry.service.pid > 0) == (name in expected)
-            rows = [line.split() for line in lines if line.strip().startswith(name + " ")]
+            if name in expected:
+                assert adapter.backend.port == service_port_for(adapter.node.port)
+            else:
+                assert adapter.backend.port == 0
+            rows = [line.split() for line in node_lines if line.strip().startswith(name + " ")]
             assert len(rows) == 1 and rows[0][-2] == entry.status
 
         level = CollapseLevel.PARTIAL
@@ -81,6 +86,15 @@ async def board(tmp_path, monkeypatch, capsys):
         yield manager, check
     finally:
         await manager.down()
+
+
+@pytest.mark.parametrize("operation", ["slot", "swap"])
+async def test_swap_live_node_keeps_single_membership(board, operation):
+    manager, check = board
+    await getattr(manager, operation)("b", "v2")
+    check({"b": "v2"})
+    await manager.swap("b", "v3")
+    check({"b": "v3"})
 
 
 async def test_swap_mock_then_restore(board):
