@@ -15,21 +15,20 @@ def test_generate_instance_decodes_component_name() -> None:
 
 
 def test_all_of_intersects_integer_bounds() -> None:
-    schema = {
-        "type": "integer",
-        "allOf": [
-            {"minimum": 5, "maximum": 15},
-            {"minimum": 2, "maximum": 10},
-            {"minimum": 3, "maximum": 12},
-        ],
-    }
-    with patch("baton.mock.random.randint", return_value=7) as randint:
-        assert generate_instance(schema) == 7
+    bounds = [
+        {"minimum": 5, "maximum": 15},
+        {"minimum": 2, "maximum": 10},
+        {"minimum": 3, "maximum": 12},
+    ]
+    for parts in (bounds, bounds[::-1]):
+        schema = {"type": "integer", "allOf": parts}
+        with patch("baton.mock.random.randint", return_value=7) as randint:
+            assert generate_instance(schema) == 7
 
-    randint.assert_called_once()
-    lower, upper = randint.call_args.args
-    assert lower == 5
-    assert upper == 10
+        randint.assert_called_once()
+        lower, upper = randint.call_args.args
+        assert lower == 5
+        assert upper == 10
 
 
 def test_generate_instance_fills_minimum_map_size() -> None:
