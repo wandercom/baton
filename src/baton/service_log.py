@@ -146,6 +146,9 @@ class ServiceLogCollector:
         """Yield recent records, then wait for and yield newly appended records."""
         path = Path(project_dir) / BATON_DIR / LOGS_FILE
         while not path.exists():
+            # Once we start waiting, the first records are new appends.
+            if last_n == 0:
+                last_n = None
             time.sleep(poll_interval)
 
         with open(path) as log_file:
@@ -158,7 +161,8 @@ class ServiceLogCollector:
                 if not line.endswith("\n"):
                     log_file.seek(offset)
                     break
-                history.append(line)
+                if last_n != 0:
+                    history.append(line)
 
             if last_n is not None:
                 history = history[-last_n:]
