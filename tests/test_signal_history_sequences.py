@@ -93,6 +93,27 @@ def test_bridge_history_prefix(project_dir: Path, adapters, prefix: str):
     assert saved == [bridge.model_dump()]
 
 
+@pytest.mark.parametrize("prefix, limit", [("", 1), ("{\n", 1), ("null\n", -2)])
+def test_bridge_history_after_damaged_row(project_dir: Path, prefix: str, limit: int):
+    path = project_dir / ".baton" / SIGNALS_FILE
+    path.parent.mkdir()
+    history = (
+        prefix + '{"node_name":"bridge","direction":"inbound","path":"/loop",'
+        '"timestamp":"2040-01-01T08:00:00Z"}\n'
+    )
+    path.write_text(history)
+    bridge = {
+        "node_name": "bridge",
+        "direction": "inbound",
+        "path": "/loop",
+        "timestamp": "2040-01-01T08:00:00Z",
+    }
+
+    saved = SignalAggregator.load_history(project_dir, node="bridge", last_n=limit)
+    assert saved == ([bridge] if limit == 1 else [])
+    assert path.read_text() == history
+
+
 @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4, 5, 6, 8, 9, 10])
 def test_signal_history_sequences(project_dir: Path, adapters, seed: int):
     rng = random.Random(seed)

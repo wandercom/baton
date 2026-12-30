@@ -193,15 +193,26 @@ class SignalAggregator:
             matches: collections.deque[dict] = collections.deque(
                 maxlen=min(last_n, sys.maxsize)
             )
+            decode_error = None
             with open(path) as f:
                 for line in f:
                     line = line.strip()
                     if line:
-                        record = json.loads(line)
+                        try:
+                            record = json.loads(line)
+                        except json.JSONDecodeError as exc:
+                            # Only a full set of newer matches makes this row irrelevant.
+                            decode_error = exc
+                            matches.clear()
+                            continue
                         if isinstance(record, dict) and record.get("node_name") == node:
                             matches.append(record)
+            if decode_error is not None and len(matches) < last_n:
+                raise decode_error
             return list(matches)
 
         records = read_jsonl(project_dir, SIGNALS_FILE)
-        records = [r for r in records if r.get("node_name") == node]
+        records = [
+            r for r in records if isinstance(r, dict) and r.get("node_name") == node
+        ]
         return records[-last_n:] if last_n is not None else records
