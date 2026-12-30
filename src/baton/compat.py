@@ -13,6 +13,7 @@ from typing import Any
 
 import yaml
 
+from baton.mock import _resolve_ref
 from baton.schemas import ServiceManifest
 
 
@@ -112,11 +113,24 @@ def _extract_response_schema(operation: dict, components: dict) -> Any:
     responses = operation.get("responses", {})
     success = responses.get("200") or responses.get("201") or {}
     content = success.get("content", {}).get("application/json", {})
-    schema = content.get("schema", {})
-    if "$ref" in schema:
-        ref_name = schema["$ref"].split("/")[-1]
-        schema = components.get(ref_name, {})
-    return schema or None
+    resolved: dict[int, dict] = {}
+
+    def resolve(schema: dict) -> dict:
+        # Cache before descending so recursive components share one copy.
+        if id(schema) in resolved:
+            return resolved[id(schema)]
+        result = _resolve_ref(schema, {"schemas": components}).copy()
+        resolved[id(schema)] = result
+        if isinstance(result.get("items"), dict):
+            result["items"] = resolve(result["items"])
+        if "properties" in result:
+            result["properties"] = {
+                key: resolve(value) if isinstance(value, dict) else value
+                for key, value in result["properties"].items()
+            }
+        return result
+
+    return resolve(content.get("schema", {})) or None
 
 
 def _compare_paths(
@@ -165,36 +179,47 @@ def _compare_schemas(
 
     Provider can return extra fields (structural subtyping).
     """
-    expected_type = expected.get("type")
-    actual_type = actual.get("type")
+    pending = [(expected, actual)]
+    seen: set[tuple[int, int]] = set()
+    missing: set[str] = set()
+    while pending:
+        expected, actual = pending.pop()
+        pair = (id(expected), id(actual))
+        if pair in seen:
+            continue
+        seen.add(pair)
 
-    if expected_type and actual_type and expected_type != actual_type:
-        report.add(CompatIssue(
-            consumer=consumer, provider=provider,
-            path=path, method=method, severity="error",
-            detail=f"Type mismatch: expected '{expected_type}', got '{actual_type}'",
-        ))
-        return
-
-    if expected_type == "object":
-        expected_required = set(expected.get("required", []))
-        actual_props = set(actual.get("properties", {}).keys())
-        missing = expected_required - actual_props
-        if missing:
+        expected_type = expected.get("type")
+        actual_type = actual.get("type")
+        if expected_type and actual_type and expected_type != actual_type:
             report.add(CompatIssue(
                 consumer=consumer, provider=provider,
                 path=path, method=method, severity="error",
-                detail=f"Missing required properties: {missing}",
+                detail=f"Type mismatch: expected '{expected_type}', got '{actual_type}'",
             ))
+            continue
 
-    if expected_type == "array":
-        exp_items = expected.get("items", {})
-        act_items = actual.get("items", {})
-        if exp_items and act_items:
-            _compare_schemas(
-                consumer, provider, path, method,
-                exp_items, act_items, report,
-            )
+        if expected_type == "object":
+            expected_props = expected.get("properties", {})
+            actual_props = actual.get("properties", {})
+            missing.update(set(expected.get("required", [])) - actual_props.keys())
+            for key, child in expected_props.items():
+                offered = actual_props.get(key)
+                if isinstance(child, dict) and isinstance(offered, dict):
+                    pending.append((child, offered))
+
+        if expected_type == "array":
+            exp_items = expected.get("items", {})
+            act_items = actual.get("items", {})
+            if exp_items and act_items:
+                pending.append((exp_items, act_items))
+
+    if missing:
+        report.add(CompatIssue(
+            consumer=consumer, provider=provider,
+            path=path, method=method, severity="error",
+            detail=f"Missing required properties: {missing}",
+        ))
 
 
 @dataclass(frozen=True)
