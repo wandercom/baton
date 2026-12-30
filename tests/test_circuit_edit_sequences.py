@@ -1,11 +1,14 @@
 """CLI regression coverage for interrupted edge edits."""
 
 import random
+from collections import UserDict
 
 import pytest
 import yaml
 
 from baton.cli import main
+from baton.config import _parse_circuit
+from baton.schemas import EdgeSpec
 
 
 BASE = {
@@ -28,6 +31,16 @@ def run_edge(capsys, action, source, target):
     output = capsys.readouterr()
     assert "Traceback" not in output.out + output.err
     return status, output.err
+
+
+@pytest.mark.parametrize("mapping", [UserDict, dict])
+def test_parse_circuit_accepts_edge_mappings(mapping):
+    circuit = _parse_circuit({
+        "nodes": BASE["nodes"],
+        "edges": [mapping(source="b", target="a")],
+    })
+
+    assert circuit.edges == [EdgeSpec(source="b", target="a")]
 
 
 def test_edge_add_after_unfinished_entry(project, capsys):

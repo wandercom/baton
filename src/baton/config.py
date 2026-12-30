@@ -10,6 +10,7 @@ deploy, and security sections via load_circuit_config / save_circuit_config.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 
 import yaml
@@ -176,7 +177,7 @@ def _parse_circuit(raw: dict) -> CircuitSpec:
         nodes.append(NodeSpec(**clean))
     edges = []
     for index, e in enumerate(raw.get("edges", []), start=1):
-        if not isinstance(e, dict):
+        if not isinstance(e, Mapping):
             raise ValueError(f"Invalid edge {index}: expected a mapping with source and target")
         clean = {k: v for k, v in e.items() if k in _EDGE_SPEC_KEYS}
         edges.append(EdgeSpec(**clean))
