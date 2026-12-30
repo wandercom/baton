@@ -66,8 +66,10 @@ class _Exchange(_Buffer):
         await self.server._handle_request(request, self.response)
 
         reply = self.response.data
+        if self.action == "cut_body":
+            reply = reply[:-1]
         if self.action == "split_both" or (
-            self.action in ("split", "interrupted") and data.startswith(b"POST ")
+            self.action in ("split", "interrupted", "cut_body") and data.startswith(b"POST ")
         ):
             if data.startswith(b"GET "):
                 boundary = reply.index(b"\r\n\r\n") + 4
@@ -109,6 +111,8 @@ async def _replay(
         if action == "both" or (host == "b" and action == "other"):
             raise ConnectionRefusedError
         outcome = action if host == "a" else "up"
+        if outcome == "cut_body" and exchanges:
+            raise ConnectionRefusedError
         if outcome in ("refuse", "inspect"):
             raise ConnectionRefusedError
         if outcome == "timeout":
@@ -137,6 +141,8 @@ async def _replay(
                     assert reply.startswith(b"HTTP/1.1 200 OK\r\n")
 
             states = {name: peer.reachable for name, peer in manager.peer_states.items()}
+            if action == "split_both" and state_factory is _make_local_state:
+                assert manager.peer_states["a"].node_count == len(state_factory().adapters)
             events = [(e["type"], e["peer"], e.get("failures")) for e in manager.events]
             rounds.append((states, events))
     return rounds
@@ -175,6 +181,42 @@ def test_complete_peer_state_restores_before_eof(recovery):
     rounds = asyncio.run(_replay(
         [recovery], names=("a",), state_factory=CircuitState, setup=("refuse", "refuse"),
         timeout=0.1,
+    ))
+    assert rounds[-1] == (
+        {"a": True},
+        [("federated_failover", "a", 2), ("federated_restore", "a", None)],
+    )
+
+
+@pytest.mark.parametrize("reply", ["cut_body", "split"])
+def test_only_complete_heartbeat_ends_outage(reply):
+    actions = ["refuse", "refuse", reply, "refuse", "refuse", "up", "up"]
+    rounds = asyncio.run(_replay(actions, names=("a",), setup=()))
+    failover = ("federated_failover", "a", 2)
+    restore = ("federated_restore", "a", None)
+    cycle = [failover, restore]
+    complete = reply == "split"
+    previous = cycle if complete else []
+    assert rounds == [
+        ({"a": False}, []),
+        ({"a": False}, [failover]),
+        ({"a": complete}, cycle if complete else [failover]),
+        ({"a": False}, cycle if complete else [failover]),
+        ({"a": False}, previous + [failover]),
+        ({"a": True}, previous + cycle),
+        ({"a": True}, previous + cycle),
+    ]
+
+
+def _large_state():
+    adapter = _make_local_state().adapters["api"]
+    return _make_local_state(adapters={f"node-{i}": adapter for i in range(1200)})
+
+
+@pytest.mark.parametrize("state_factory", [lambda: None, _large_state, _make_local_state])
+def test_split_recovery_with_different_peer_states(state_factory):
+    rounds = asyncio.run(_replay(
+        ["split_both"], names=("a",), state_factory=state_factory, setup=("refuse", "refuse"),
     ))
     assert rounds[-1] == (
         {"a": True},

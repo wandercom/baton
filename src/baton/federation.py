@@ -251,8 +251,14 @@ class FederationManager:
                 self._consecutive_failures[peer.name] = 0
                 # Pull peer state
                 peer_state = await self._pull_peer_state(peer)
-                if peer_state:
-                    self._server.update_peer(peer_state)
+                if peer_state is None:
+                    # A complete heartbeat establishes reachability even without node data.
+                    previous = self.peer_states.get(peer.name, PeerState(cluster_name=peer.name))
+                    peer_state = previous.model_copy(update={
+                        "reachable": True,
+                        "last_heartbeat": _now_iso(),
+                    })
+                self._server.update_peer(peer_state)
 
                 # Check for restore
                 if peer.name in self._failed_over:
@@ -324,14 +330,26 @@ class FederationManager:
             try:
                 writer.write(request)
                 await writer.drain()
-                status_line = await asyncio.wait_for(
-                    reader.readuntil(b"\r\n"), timeout=self._config.heartbeat_timeout_s,
-                )
+                async with asyncio.timeout(self._config.heartbeat_timeout_s):
+                    headers = await reader.readuntil(b"\r\n\r\n")
+                    status, *lines = headers.split(b"\r\n")
+                    parts = status.split()
+                    if len(parts) < 2 or parts[1] != b"200":
+                        return False
+
+                    lengths = [
+                        line.split(b":", 1)[1].strip()
+                        for line in lines if line.lower().startswith(b"content-length:")
+                    ]
+                    if len(lengths) != 1 or not lengths[0].isdigit():
+                        return False
+                    length = int(lengths[0])
+                    if not 0 < length <= 4096:
+                        return False
+                    reply = await reader.readexactly(length)
+                    return json.loads(reply).get("ok") is True
             finally:
                 writer.close()
-
-            parts = status_line.split()
-            return len(parts) >= 2 and parts[1] == b"200"
         except Exception as e:
             logger.debug(f"Heartbeat to {peer.name} failed: {e}")
             return False
@@ -380,13 +398,14 @@ class FederationManager:
             if body:
                 data = json.loads(body)
                 health_summary = {}
-                for name, info in data.get("nodes", {}).items():
+                nodes = data.get("nodes") or {}
+                for name, info in nodes.items():
                     health_summary[name] = info.get("health", "unknown")
                 return PeerState(
                     cluster_name=peer.name,
                     reachable=True,
                     last_heartbeat=_now_iso(),
-                    node_count=len(data.get("nodes", {})),
+                    node_count=len(nodes),
                     live_nodes=data.get("live_nodes", []),
                     health_summary=health_summary,
                 )
