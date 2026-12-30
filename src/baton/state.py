@@ -77,6 +77,8 @@ def read_jsonl(
     project_dir: str | Path, filename: str, last_n: int | None = None
 ) -> list[dict]:
     """Read JSONL file, optionally last N lines."""
+    if last_n == 0:
+        return []
     path = Path(project_dir) / BATON_DIR / filename
     if not path.exists():
         return []
