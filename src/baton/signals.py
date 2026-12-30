@@ -180,7 +180,8 @@ class SignalAggregator:
         last_n: int | None = None,
     ) -> list[dict]:
         """Read from .baton/signals.jsonl."""
-        records = read_jsonl(project_dir, SIGNALS_FILE, last_n=last_n)
-        if node:
-            records = [r for r in records if r.get("node_name") == node]
-        return records
+        if not node:
+            return read_jsonl(project_dir, SIGNALS_FILE, last_n=last_n)
+        records = read_jsonl(project_dir, SIGNALS_FILE)
+        records = [r for r in records if r.get("node_name") == node]
+        return records[-last_n:] if last_n is not None else records
