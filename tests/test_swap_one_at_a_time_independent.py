@@ -48,12 +48,15 @@ def boot(project_dir, monkeypatch):
         listeners[port] = handler
         return MagicMock(spec=asyncio.Server)
 
-    async def launch(command, **kwargs):
+    async def launch(command, *args, **kwargs):
         launches.append(command)
         if command == "broken":
             raise FileNotFoundError(command)
         pid = 1000 + len(launches)
-        address = ("127.0.0.1", int(kwargs["env"]["BATON_SERVICE_PORT"]))
+        port = kwargs["env"]["BATON_SERVICE_PORT"]
+        if command == "python3" and args[:2] == ("-m", "http.server"):
+            port = args[2]
+        address = ("127.0.0.1", int(port))
         if address in endpoints.values() or address[1] in listeners:
             raise OSError("Address already in use")
         endpoints[pid] = address
@@ -185,6 +188,29 @@ async def test_plain_swap(boot, capsys):
     manager, get, _ = await boot(wired=False)
     await manager.swap("b", "v2")
     _status(manager, capsys, "full_live", ["Live:    b"])
+    await _live(manager, get)
+
+
+@_run
+async def test_swap_reuses_exited_service_port(boot):
+    manager, get, _ = await boot(contract=True, wired=False)
+    command = "python3 -m http.server 37001 --bind 127.0.0.1"
+    await manager.slot("b", command)
+    await manager._process_mgr.processes["b"].process.wait()
+    assert not manager._process_mgr.is_running("b")
+
+    assert await manager.swap("b", command) is None
+    assert manager.adapters["b"].backend.port == 37001
+    assert manager._process_mgr.get_pid("b") == 1002
+    await _live(manager, get, command)
+
+
+@_run
+async def test_swap_preserves_running_service_port(boot):
+    manager, get, _ = await boot(contract=True, wired=False)
+    await manager.slot("b", "python3 -m http.server 37001 --bind 127.0.0.1")
+    await manager.swap("b", "v2")
+    assert manager.adapters["b"].backend.port != 37001
     await _live(manager, get)
 
 

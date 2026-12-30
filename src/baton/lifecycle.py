@@ -369,8 +369,11 @@ class LifecycleManager:
         if adapter.routing and adapter.routing.strategy != RoutingStrategy.SINGLE:
             raise RuntimeError(f"Cannot swap '{node_name}' while routing is configured")
 
+        # Only a known exit releases the backend. Wired mocks have no process.
+        previous = self._process_mgr._processes.get(node_name)
+        exited = previous is not None and previous.process.returncode is not None
+        service_port = self._available_port(adapter, reuse_backend=exited)
         # Hold both ports through process exit, including after publication.
-        service_port = self._available_port(adapter)
         self._swap_ports[node_name] = (service_port, adapter.backend.port)
         committed = False
         temp_name = f"{node_name}__swap"
@@ -396,13 +399,15 @@ class LifecycleManager:
             finally:
                 del self._swap_ports[node_name]
 
-    def _available_port(self, adapter: Adapter) -> int:
+    def _available_port(self, adapter: Adapter, *, reuse_backend: bool = False) -> int:
         """Avoid listeners, wired mocks, active routes and pending swaps."""
         occupied = {port for pair in self._swap_ports.values() for port in pair}
         for current in self._adapters.values():
-            occupied.update((current.node.port, current.node.management_port, current.backend.port))
-            if current is not adapter or current.backend.is_configured:
-                occupied.add(service_port_for(current.node.port))
+            occupied.update((current.node.port, current.node.management_port))
+            if current is not adapter or not reuse_backend:
+                occupied.add(current.backend.port)
+                if current is not adapter or current.backend.is_configured:
+                    occupied.add(service_port_for(current.node.port))
             if current.routing:
                 occupied.update(target.port for target in current.routing.targets)
 
