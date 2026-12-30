@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import yaml
 
@@ -66,8 +67,14 @@ def save_circuit(circuit: CircuitSpec, project_dir: str | Path) -> None:
     """Save CircuitSpec to baton.yaml in the given directory."""
     path = Path(project_dir) / CONFIG_FILENAME
     data = _serialize_circuit(circuit)
-    with open(path, "w") as f:
-        yaml.dump(data, f, default_flow_style=False, sort_keys=False)
+    f = NamedTemporaryFile(mode="w", dir=path.parent, delete=False)
+    temp_path = Path(f.name)
+    try:
+        with f:
+            yaml.dump(data, f, default_flow_style=False, sort_keys=False)
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 def load_circuit_config(project_dir: str | Path) -> CircuitConfig:

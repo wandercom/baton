@@ -99,6 +99,38 @@ class TestSaveCircuit:
         assert loaded.nodes[0].name == "api"
         assert loaded.nodes[1].proxy_mode == "tcp"
 
+    def test_interrupted_repeat_save(self, project_dir: Path, monkeypatch):
+        circuit = CircuitSpec(
+            name="fork",
+            nodes=[
+                NodeSpec(name="root", port=9001),
+                NodeSpec(name="left", port=9002),
+                NodeSpec(name="right", port=9003),
+                NodeSpec(name="end", port=9004),
+            ],
+            edges=[
+                EdgeSpec(source="root", target="left", label="route"),
+                EdgeSpec(source="root", target="right"),
+                EdgeSpec(source="left", target="end"),
+                EdgeSpec(source="right", target="end"),
+            ],
+        )
+        save_circuit(circuit, project_dir)
+        path = project_dir / "baton.yaml"
+        before = path.read_bytes()
+
+        def fail_dump(*args, **kwargs):
+            raise OSError("interrupted save")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(yaml, "dump", fail_dump)
+            with pytest.raises(OSError, match="interrupted save"):
+                save_circuit(circuit, project_dir)
+
+        loaded = load_circuit(project_dir)
+        assert path.read_bytes() == before
+        assert loaded == circuit
+
     def test_save_empty(self, project_dir: Path):
         circuit = CircuitSpec(name="empty")
         save_circuit(circuit, project_dir)
