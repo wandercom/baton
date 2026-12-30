@@ -1,0 +1,121 @@
+"""Exercise lifecycle transitions through persistence and local CLI status."""
+
+import asyncio
+import random
+from itertools import count
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from baton.adapter import Adapter
+from baton.adapter_control import AdapterControlServer
+from baton.cli import main
+from baton.config import load_circuit, save_circuit
+from baton.lifecycle import LifecycleManager
+from baton.schemas import CircuitSpec, CollapseLevel, EdgeSpec, NodeSpec, NodeStatus
+from baton.state import load_state
+
+
+@pytest.fixture
+async def board(tmp_path, monkeypatch, capsys):
+    circuit = CircuitSpec(
+        name="diamond",
+        nodes=[NodeSpec(name=name, port=17000 + i) for i, name in enumerate("abcd")],
+        edges=[EdgeSpec(source=s, target=t) for s, t in ("ab", "ac", "bd", "cd")],
+    )
+    save_circuit(circuit, tmp_path)
+    pids = count(10000)
+
+    async def spawn(command, **kwargs):
+        if command == "broken":
+            raise OSError("simulated launch failure")
+        return Mock(pid=next(pids), stdout=None, stderr=None, returncode=None,
+                    wait=AsyncMock(return_value=0))
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(Adapter, "start", AsyncMock())
+    monkeypatch.setattr(AdapterControlServer, "start", AsyncMock())
+    # Avoid real startup delays without changing the event loop's sleep.
+    monkeypatch.setattr("baton.lifecycle.asyncio", Mock(wraps=asyncio, sleep=AsyncMock()))
+
+    manager = LifecycleManager(tmp_path)
+    await manager.up(mock=True)
+    original = manager.adapters
+
+    def check(expected):
+        stored = load_state(tmp_path)
+        capsys.readouterr()
+        assert main(["status", "--dir", str(tmp_path)]) == 0
+        lines = capsys.readouterr().out.splitlines()
+        assert load_circuit(tmp_path) == circuit
+        assert manager._circuit == circuit
+        assert stored is not None
+        assert stored == manager.state
+        assert stored.circuit_name == circuit.name
+        assert stored.adapters.keys() == manager.adapters.keys() == set("abcd")
+        for name, adapter in manager.adapters.items():
+            assert adapter is original[name]
+            entry = stored.adapters[name]
+            assert entry.node_name == name
+            assert entry.status == (NodeStatus.ACTIVE if name in expected else NodeStatus.LISTENING)
+            assert entry.service.is_mock == (name not in expected)
+            assert entry.service.command == expected.get(name, "")
+            assert entry.service.pid == (manager._process_mgr.get_pid(name) or 0)
+            assert (entry.service.pid > 0) == (name in expected)
+            rows = [line.split() for line in lines if line.strip().startswith(name + " ")]
+            assert len(rows) == 1 and rows[0][-2] == entry.status
+
+        level = CollapseLevel.PARTIAL
+        if not expected:
+            level = CollapseLevel.FULL_MOCK
+        elif len(expected) == 4:
+            level = CollapseLevel.FULL_LIVE
+        assert sorted(stored.live_nodes) == sorted(expected)
+        assert stored.collapse_level == level
+        assert f"State:   {level}" in lines
+        live = [line.split(":", 1)[1].strip() for line in lines if line.startswith("Live:")]
+        assert live == ([", ".join(stored.live_nodes)] if expected else [])
+
+    try:
+        check({})
+        yield manager, check
+    finally:
+        await manager.down()
+
+
+async def test_swap_mock_then_restore(board):
+    manager, check = board
+    await manager.swap("b", "v2")
+    check({"b": "v2"})
+    await manager.slot_mock("b")
+    check({})
+
+
+@pytest.mark.parametrize("seed", range(10))
+async def test_slot_sequence(board, seed):
+    manager, check = board
+    rng = random.Random(seed)
+    expected = {}
+    for step in range(50):
+        name = rng.choice("abcd")
+        action = rng.choices(("slot", "swap", "mock", "fail_swap"), weights=(3, 4, 3, 2))[0]
+        command = f"v{step + 1}"
+        try:
+            if action == "fail_swap":
+                before = load_state(manager.project_dir)
+                backend = manager.adapters[name].backend
+                with pytest.raises(OSError, match="simulated launch failure"):
+                    await manager.swap(name, "broken")
+                assert load_state(manager.project_dir) == before
+                assert manager.adapters[name].backend is backend
+            elif action == "mock":
+                await manager.slot_mock(name)
+                expected.pop(name, None)
+            else:
+                operation = manager.slot if action == "slot" else manager.swap
+                await operation(name, command)
+                expected[name] = command
+            check(expected)
+        except Exception as exc:
+            exc.add_note(f"seed={seed}, step={step}, action={action}, node={name}")
+            raise
