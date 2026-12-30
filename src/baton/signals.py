@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from baton.adapter import Adapter
 from baton.schemas import SignalRecord
-from baton.state import append_jsonl, read_jsonl
+from baton.state import BATON_DIR, append_jsonl, read_jsonl
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +183,21 @@ class SignalAggregator:
         """Read from .baton/signals.jsonl."""
         if not node:
             return read_jsonl(project_dir, SIGNALS_FILE, last_n=last_n)
+
+        if last_n is not None and last_n > 0:
+            # Keep only the latest matching records, even for a large history.
+            path = Path(project_dir) / BATON_DIR / SIGNALS_FILE
+            if not path.exists():
+                return []
+            matches: collections.deque[dict] = collections.deque(maxlen=last_n)
+            with open(path) as f:
+                for line in f:
+                    if line.strip():
+                        record = json.loads(line)
+                        if record.get("node_name") == node:
+                            matches.append(record)
+            return list(matches)
+
         records = read_jsonl(project_dir, SIGNALS_FILE)
         records = [r for r in records if r.get("node_name") == node]
         return records[-last_n:] if last_n is not None else records
