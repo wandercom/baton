@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+import pytest
 
 from baton.adapter import Adapter
 from baton.collapse import compute_mock_backends
 from baton.custodian import Custodian
 from baton.lifecycle import LifecycleManager
 from baton.schemas import CircuitSpec, CircuitState, CustodianAction, NodeSpec, NodeStatus
-from baton.state import load_state
 
 ODDS = {
     "refuse": 27,
@@ -41,19 +43,33 @@ class Boundary:
         self.action = "live"
         self.trace = []
         self.alive = set()
+        self.ports = {}
+        self.ready = []
+        self.saved = {}
+        self.events = []
         self.pid = 0
         self.probes = 0
         self.responds = False
+
+    def save_state(self, state, directory):
+        self.saved[directory] = state.model_dump_json()
+
+    def load_state(self, directory):
+        return CircuitState.model_validate_json(self.saved[directory])
 
     async def spawn(self, *args, **kwargs):
         if self.action == "missing":
             self.trace.append("launch failed")
             raise FileNotFoundError("executable missing")
         self.pid += 1
+        self.ports[self.pid] = int(kwargs["env"]["BATON_SERVICE_PORT"])
         child = SimpleNamespace(pid=self.pid, returncode=None)
 
         self.trace.append(("started", child.pid))
-        self.alive.add(child.pid)
+        if self.action == "exited":
+            child.returncode = 1
+        else:
+            self.alive.add(child.pid)
 
         def terminate():
             self.trace.append(("terminated", child.pid))
@@ -68,6 +84,11 @@ class Boundary:
         return 0
 
     async def connect(self, host, port):
+        if len(self.alive) == 2:
+            self.ready.append((port, self.alive.copy()))
+            if self.action == "unready" or port != self.ports[self.pid]:
+                raise ConnectionRefusedError
+            return None, SimpleNamespace(close=lambda: None, wait_closed=self.finish)
         self.probes += 1
         if self.action == "timeout":
             raise TimeoutError
@@ -102,7 +123,7 @@ async def interrupt(monitor, action):
         assert not monitor.is_running
 
 
-async def play(actions, directory, io):
+async def setup(directory):
     node = NodeSpec(name="n", port=14002, proxy_mode="tcp")
     adapter = Adapter(node)
     state = CircuitState()
@@ -114,12 +135,18 @@ async def play(actions, directory, io):
     monitor = Custodian(manager.adapters, state, lifecycle=manager)
     observer = Custodian(manager.adapters, state)
     await manager.slot("n", "./run")
+    return manager, monitor, observer, adapter, state
+
+
+async def play(actions, directory, io):
+    manager, monitor, observer, adapter, state = await setup(directory)
     kind, status, failures = "live", NodeStatus.ACTIVE, 0
     history = {monitor: [], observer: []}
 
     for action in actions:
         io.action = action
         io.trace.clear()
+        io.ready.clear()
         io.probes = 0
         old_pid = manager._process_mgr.get_pid("n")
         current = observer if action == "unmanaged" else monitor
@@ -174,6 +201,8 @@ async def play(actions, directory, io):
                 new_pid = manager._process_mgr.get_pid("n")
                 if success:
                     assert new_pid not in (None, old_pid)
+                    assert adapter.backend.port == io.ports[new_pid] != io.ports[old_pid]
+                    assert io.ready == [(adapter.backend.port, {old_pid, new_pid})]
                     assert io.trace == [("started", new_pid), ("terminated", old_pid)]
                 else:
                     assert io.trace == ["launch failed"]
@@ -207,63 +236,141 @@ async def play(actions, directory, io):
         else:
             assert pid is None
             assert not io.alive
-        stored = load_state(directory)
+        stored = io.load_state(directory)
         assert stored is not None and stored.adapters["n"].service == actual.service
         assert stored.live_nodes == state.live_nodes == (["n"] if kind == "live" else [])
 
 
-async def run(directory: Path, actions: list[str]):
+@contextmanager
+def offline():
     io = Boundary()
     with (
         patch("asyncio.open_connection", io.connect),
         patch("asyncio.create_subprocess_exec", io.spawn),
-        patch("baton.lifecycle.asyncio", SimpleNamespace(sleep=io.finish)),
+        patch("baton.lifecycle.asyncio.sleep", io.finish),
+        patch("baton.lifecycle._restart_port", lambda current: current + 1),
+        patch("baton.lifecycle.save_state", io.save_state),
+        patch("baton.dora.append_jsonl", lambda directory, name, event: io.events.append(event)),
     ):
+        yield io
+
+
+async def run(directory: Path, actions: list[str]):
+    with offline() as io:
         await play(actions, directory, io)
 
 
-def test_restart_starts_replacement_before_terminating_old_process(project_dir: Path):
-    asyncio.run(run(project_dir, ["refuse"] * 3))
+@pytest.mark.parametrize("action, detail", [("unready", "not ready"), ("exited", "exited")])
+def test_unready_replacement_preserves_incumbent(action, detail):
+    async def check():
+        with offline() as io:
+            directory = Path("board")
+            manager, monitor, _, adapter, state = await setup(directory)
+            old = adapter.backend
+            io.action = action
+            for _ in range(3):
+                events = await monitor.check_once()
+            assert len(events) == 1 and events[0].action == RESTART
+            assert not events[0].success and detail in events[0].detail
+            assert adapter.backend == old
+            assert io.alive == {1} and manager._process_mgr.get_pid("n") == 1
+            assert state.adapters["n"].consecutive_failures == 3
+            assert io.load_state(directory).adapters["n"].service.pid == 1
+            assert len(io.events) == 1
+
+    asyncio.run(check())
 
 
-def test_missing_executable_preserves_running_process(project_dir: Path):
-    asyncio.run(run(project_dir, ["refuse", "refuse", "missing"]))
+def test_cancel_during_retirement_finishes_handoff():
+    async def check():
+        with offline() as io:
+            directory = Path("board")
+            manager, _, _, adapter, state = await setup(directory)
+            retiring = asyncio.Event()
+            release = asyncio.Event()
+            child = manager._process_mgr.processes["n"].process
+            terminate = child.terminate
+
+            async def wait():
+                await release.wait()
+                terminate()
+                return child.returncode
+
+            child.terminate = retiring.set
+            child.wait = wait
+            async with asyncio.timeout(2):
+                task = asyncio.create_task(manager.restart_service("n"))
+                await retiring.wait()
+                task.cancel()
+                loop = asyncio.get_running_loop()
+                loop.call_soon(task.cancel)
+                loop.call_soon(release.set)
+                with suppress(asyncio.CancelledError):
+                    await task
+            assert task.cancelled()
+            assert io.alive == {2} and manager._process_mgr.get_pid("n") == 2
+            assert adapter.backend.port == io.ports[2]
+            assert state.adapters["n"].service.pid == 2
+            assert io.load_state(directory).adapters["n"].service.pid == 2
+
+    asyncio.run(check())
 
 
-def test_cancel_during_poll_clears_running_flag(project_dir: Path):
-    asyncio.run(run(project_dir, ["cancel"]))
+def test_stop_after_swap_logs_tracking_key(caplog):
+    async def check():
+        with offline():
+            manager, _, _, _, _ = await setup(Path("board"))
+            await manager.swap("n", "./run")
+            caplog.clear()
+            await manager._process_mgr.stop("n")
+            assert "Stopped process for [n]: pid=2" in caplog.messages
+
+    with caplog.at_level(logging.INFO, logger="baton.process"):
+        asyncio.run(check())
 
 
-def test_stop_twice_during_poll(project_dir: Path):
-    asyncio.run(run(project_dir, ["stop_twice"]))
+def test_restart_starts_replacement_before_terminating_old_process():
+    asyncio.run(run(Path("board"), ["refuse"] * 3))
 
 
-def test_timeout_streak_resets_on_health(project_dir: Path):
-    asyncio.run(run(project_dir, ["timeout", "timeout", "reachable", "timeout"]))
+def test_missing_executable_preserves_running_process():
+    asyncio.run(run(Path("board"), ["refuse", "refuse", "missing"]))
 
 
-def test_unmanaged_failures_recover_on_health(project_dir: Path):
-    asyncio.run(run(project_dir, ["unmanaged"] * 6 + ["history", "reachable"]))
+def test_cancel_during_poll_clears_running_flag():
+    asyncio.run(run(Path("board"), ["cancel"]))
 
 
-def test_fallback_at_six_leaves_no_target(project_dir: Path):
-    asyncio.run(run(project_dir, ["unmanaged"] * 5 + ["refuse", "reachable", "history"]))
+def test_stop_twice_during_poll():
+    asyncio.run(run(Path("board"), ["stop_twice"]))
 
 
-def test_repeated_launch_failures_lead_to_fallback(project_dir: Path):
-    asyncio.run(run(project_dir, ["refuse"] * 2 + ["missing"] * 4 + ["reachable"]))
+def test_timeout_streak_resets_on_health():
+    asyncio.run(run(Path("board"), ["timeout", "timeout", "reachable", "timeout"]))
 
 
-def test_failing_mock_escalates(project_dir: Path):
-    asyncio.run(run(project_dir, ["mock"] + ["refuse"] * 3 + ["history", "reachable"]))
+def test_unmanaged_failures_recover_on_health():
+    asyncio.run(run(Path("board"), ["unmanaged"] * 6 + ["history", "reachable"]))
 
 
-def test_seeded_recovery(project_dir: Path):
+def test_fallback_at_six_leaves_no_target():
+    asyncio.run(run(Path("board"), ["unmanaged"] * 5 + ["refuse", "reachable", "history"]))
+
+
+def test_repeated_launch_failures_lead_to_fallback():
+    asyncio.run(run(Path("board"), ["refuse"] * 2 + ["missing"] * 4 + ["reachable"]))
+
+
+def test_failing_mock_escalates():
+    asyncio.run(run(Path("board"), ["mock"] + ["refuse"] * 3 + ["history", "reachable"]))
+
+
+def test_seeded_recovery():
     async def batch():
         # Seed 18 reaches fallback after repeated launch failures.
         for seed in (0, 1, 2, 3, 4, 5, 6, 7, 8, 18):
             actions = random.Random(seed).choices(list(ODDS), weights=list(ODDS.values()), k=50)
-            await run(project_dir / str(seed), actions)
+            await run(Path(str(seed)), actions)
 
     start = time.monotonic()
     asyncio.run(asyncio.wait_for(batch(), timeout=30))
