@@ -309,8 +309,16 @@ class LifecycleManager:
             if restart:
                 candidate = Adapter(node)
                 candidate.set_backend(target)
-                health = await candidate.health_check()
-                if health.verdict != HealthVerdict.HEALTHY:
+                attempts = 3 if node.proxy_mode == "tcp" else 1
+                for attempt in range(attempts):
+                    if attempt:
+                        await asyncio.sleep(0.5)
+                    if info.process.returncode is not None:
+                        raise RuntimeError(f"Replacement for [{node_name}] exited during startup")
+                    health = await candidate.health_check()
+                    if health.verdict == HealthVerdict.HEALTHY:
+                        break
+                else:
                     raise RuntimeError(f"Replacement for [{node_name}] not ready: {health.detail}")
 
             if restart and info.process.returncode is not None:

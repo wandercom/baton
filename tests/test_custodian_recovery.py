@@ -281,8 +281,12 @@ def test_unready_replacement_preserves_incumbent(action, detail):
     asyncio.run(check())
 
 
+@pytest.mark.parametrize("node", [
+    NodeSpec(name="n", port=14002, proxy_mode="http", contract="api.yaml"),
+    NodeSpec(name="n", port=14002, proxy_mode="tcp"),
+], ids=["http", "tcp"])
 @pytest.mark.parametrize("startup", [0, 1])
-def test_http_restart_allows_contract_startup_retries(startup):
+def test_restart_allows_startup_retries(node, startup):
     async def check():
         with offline() as io:
             now = 0.0
@@ -311,7 +315,6 @@ def test_http_restart_allows_contract_startup_retries(startup):
                 )
                 return reader, writer
 
-            node = NodeSpec(name="n", port=14002, proxy_mode="http", contract="api.yaml")
             with (
                 patch("asyncio.sleep", sleep),
                 patch("asyncio.create_subprocess_exec", spawn),
