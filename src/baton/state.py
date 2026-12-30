@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from baton.schemas import CircuitSpec, CircuitState
 
@@ -26,8 +27,11 @@ def save_state(state: CircuitState, project_dir: str | Path) -> None:
     """Save CircuitState to .baton/state.json."""
     d = ensure_baton_dir(project_dir)
     path = d / STATE_FILE
-    with open(path, "w") as f:
+    # Keep the previous snapshot visible until the new file is complete.
+    with NamedTemporaryFile("w", dir=d, delete_on_close=False) as f:
         json.dump(state.model_dump(), f, indent=2)
+        f.close()
+        Path(f.name).replace(path)
 
 
 def load_state(project_dir: str | Path) -> CircuitState | None:

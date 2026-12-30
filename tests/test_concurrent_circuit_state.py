@@ -63,9 +63,7 @@ def check_snapshot(directory, *allowed):
 
 
 async def overlap(directory, order):
-    # Both requests reach the adapter after load_state. Hold the second reply
-    # until the first command has returned and its snapshot has been checked.
-    ready = asyncio.Barrier(2)
+    # Yield to the second command without requiring it to acquire a writer lock.
     release = asyncio.Event()
     first, second = order
 
@@ -73,7 +71,8 @@ async def overlap(directory, order):
         name = {18001: "a", 18002: "b"}[port]
         assert path == "/backend"
         assert body == {"host": "127.0.0.1", "port": port + 10000}
-        await ready.wait()
+        if name == first:
+            await asyncio.sleep(0)
         if name == second:
             await release.wait()
         return 200, "{}"
@@ -83,12 +82,50 @@ async def overlap(directory, order):
 
     with patch.object(cli, "_control_post", respond):
         async with asyncio.timeout(2), asyncio.TaskGroup() as group:
-            tasks = {name: group.create_task(unslot(name)) for name in "ab"}
+            tasks = {name: group.create_task(unslot(name)) for name in order}
             assert await tasks[first] == 0
             check_snapshot(directory, snapshot(second))
             release.set()
             assert await tasks[second] == 0
     check_snapshot(directory, snapshot(""))
+
+
+@pytest.mark.parametrize("serialized", [False, True])
+@pytest.mark.parametrize("order", ["ab", "ba"])
+def test_unslot_writer_order(circuit, serialized, order):
+    unslot = cli._cmd_unslot
+    lock = asyncio.Lock()
+
+    async def serialized_unslot(args):
+        async with lock:
+            return await unslot(args)
+
+    with patch.object(cli, "_cmd_unslot", serialized_unslot if serialized else unslot):
+        asyncio.run(run_action(circuit, order))
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_partial_write(circuit, interrupt):
+    before, after = snapshot("ab"), snapshot("b")
+    save_state(before, circuit)
+
+    def partial(data, stream, **kwargs):
+        payload = json.dumps(data, **kwargs)
+        stream.write(payload[:1])
+        stream.flush()
+        if interrupt:
+            raise InterruptedError("partial write")
+        check_snapshot(circuit, before, after)
+        stream.write(payload[1:])
+
+    with patch.object(json, "dump", side_effect=partial) as dump:
+        if interrupt:
+            with pytest.raises(InterruptedError, match="partial write"):
+                save_state(after, circuit)
+        else:
+            save_state(after, circuit)
+    dump.assert_called_once()
+    check_snapshot(circuit, before if interrupt else after)
 
 
 def read_during_save(directory, before, after):
@@ -150,8 +187,21 @@ async def test_seeded_schedules(circuit, seed):
         target = rng.choice(("a", "b", ""))
         try:
             await run_action(circuit, action, target)
-        except (AssertionError, json.JSONDecodeError) as error:
+        except (AssertionError, json.JSONDecodeError, ExceptionGroup) as error:
             error.add_note(f"seed={seed} step={step} action={action} target={target!r}")
             failures.append(error)
     if failures:
         raise ExceptionGroup(f"{len(failures)} failed schedules for seed {seed}", failures)
+
+
+def test_grouped_failures_keep_replay_details(circuit):
+    async def fail(directory, action, target):
+        raise ExceptionGroup("writer", [AssertionError("intermediate snapshot")])
+
+    with patch(f"{__name__}.run_action", fail):
+        with pytest.raises(ExceptionGroup) as caught:
+            asyncio.run(test_seeded_schedules(circuit, 0))
+    failures = caught.value.exceptions
+    assert len(failures) == 50
+    for step, failure in enumerate(failures):
+        assert failure.__notes__[0].startswith(f"seed=0 step={step} action=")
