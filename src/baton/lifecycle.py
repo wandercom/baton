@@ -286,14 +286,8 @@ class LifecycleManager:
 
         async def prepare(info: ProcessInfo) -> None:
             await asyncio.sleep(0.5)
-            if restart:
-                candidate = Adapter(node)
-                candidate.set_backend(target)
-                if info.process.returncode is not None:
-                    raise RuntimeError(f"Replacement for [{node_name}] exited during startup")
-                health = await candidate.health_check()
-                if health.verdict != HealthVerdict.HEALTHY:
-                    raise RuntimeError(f"Replacement for [{node_name}] not ready: {health.detail}")
+            if restart and info.process.returncode is not None:
+                raise RuntimeError(f"Replacement for [{node_name}] exited during startup")
 
             # Runtime interface validation (if node has a contract)
             if validate and node.contract and node.proxy_mode == "http":
@@ -311,6 +305,13 @@ class LifecycleManager:
                     raise ValueError(
                         f"Service failed interface validation for [{node_name}]: {issues_str}"
                     )
+
+            if restart:
+                candidate = Adapter(node)
+                candidate.set_backend(target)
+                health = await candidate.health_check()
+                if health.verdict != HealthVerdict.HEALTHY:
+                    raise RuntimeError(f"Replacement for [{node_name}] not ready: {health.detail}")
 
             if restart and info.process.returncode is not None:
                 raise RuntimeError(f"Replacement for [{node_name}] exited during startup")

@@ -123,8 +123,8 @@ async def interrupt(monitor, action):
         assert not monitor.is_running
 
 
-async def setup(directory):
-    node = NodeSpec(name="n", port=14002, proxy_mode="tcp")
+async def setup(directory, node=None, command="./run"):
+    node = node or NodeSpec(name="n", port=14002, proxy_mode="tcp")
     adapter = Adapter(node)
     state = CircuitState()
     manager = LifecycleManager(directory)
@@ -134,7 +134,7 @@ async def setup(directory):
     manager._state = state
     monitor = Custodian(manager.adapters, state, lifecycle=manager)
     observer = Custodian(manager.adapters, state)
-    await manager.slot("n", "./run")
+    await manager.slot("n", command)
     return manager, monitor, observer, adapter, state
 
 
@@ -277,6 +277,60 @@ def test_unready_replacement_preserves_incumbent(action, detail):
             assert state.adapters["n"].consecutive_failures == 3
             assert io.load_state(directory).adapters["n"].service.pid == 1
             assert len(io.events) == 1
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("startup", [0, 1])
+def test_http_restart_allows_contract_startup_retries(startup):
+    async def check():
+        with offline() as io:
+            now = 0.0
+            launched = {}
+            failing = False
+
+            async def sleep(seconds):
+                nonlocal now
+                now += seconds
+
+            async def spawn(*args, **kwargs):
+                child = await io.spawn(*args, **kwargs)
+                launched[child.pid] = now
+                return child
+
+            async def connect(host, port):
+                pid = next(p for p in io.alive if io.ports[p] == port)
+                if (pid == 1 and failing) or (pid != 1 and now - launched[pid] < startup):
+                    raise ConnectionRefusedError
+                reader = asyncio.StreamReader()
+                reader.feed_data(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                reader.feed_eof()
+                writer = SimpleNamespace(
+                    write=lambda data: None, drain=io.finish,
+                    close=lambda: None, wait_closed=io.finish,
+                )
+                return reader, writer
+
+            node = NodeSpec(name="n", port=14002, proxy_mode="http", contract="api.yaml")
+            with (
+                patch("asyncio.sleep", sleep),
+                patch("asyncio.create_subprocess_exec", spawn),
+                patch("asyncio.open_connection", connect),
+                patch("baton.compat._load_api_paths", return_value={"/health": {"GET": None}}),
+            ):
+                manager, monitor, _, adapter, state = await setup(
+                    Path("board"), node, './run "$BATON_SERVICE_PORT"',
+                )
+                failing = True
+                for _ in range(6):
+                    await sleep(5)
+                    await monitor.check_once()
+
+            assert [(e.action, e.success) for e in monitor.events] == [(RESTART, True)]
+            assert io.alive == {2} and manager._process_mgr.get_pid("n") == 2
+            assert adapter.backend.port == io.ports[2]
+            assert state.adapters["n"].status == NodeStatus.ACTIVE
+            assert state.adapters["n"].consecutive_failures == 0
 
     asyncio.run(check())
 
