@@ -178,6 +178,37 @@ def test_existing_worker_update_supplies_neighbor_url(client, circuit, target):
     assert state.live_nodes == ["api", "job-worker"]
 
 
+@pytest.mark.parametrize("existing_worker", [False, True])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_deploy_waits_for_neighbor_update(client, circuit, target, existing_worker, blocked):
+    neighbor = client.update_service.return_value
+    if existing_worker:
+        client.create_service.side_effect = [operation(API_URL), RuntimeError("Already Exists")]
+        client.update_service.side_effect = [operation(WORKER_URL), neighbor]
+
+    async def check_completion():
+        started = asyncio.Event()
+        release = asyncio.Event()
+        if not blocked:
+            release.set()
+
+        async def result():
+            started.set()
+            await release.wait()
+
+        neighbor.result.side_effect = result
+        deploy = asyncio.create_task(GCPProvider().deploy(circuit, target))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        if blocked:
+            assert not deploy.done()
+            release.set()
+        state = await asyncio.wait_for(deploy, timeout=1)
+        neighbor.result.assert_awaited_once_with()
+        assert state.live_nodes == ["api", "job-worker"]
+
+    asyncio.run(check_completion())
+
+
 def test_failed_worker_is_faulted_and_unroutable(client, circuit, target):
     client.create_service.side_effect = [operation(API_URL), RuntimeError("quota exceeded")]
     state = asyncio.run(GCPProvider().deploy(circuit, target))
