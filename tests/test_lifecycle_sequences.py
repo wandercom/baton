@@ -6,6 +6,7 @@ import random
 import signal
 from argparse import Namespace
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -13,7 +14,15 @@ import pytest
 from baton import lifecycle
 from baton.cli import _cmd_down
 from baton.config import save_circuit
-from baton.schemas import CircuitConfig, CircuitSpec, CircuitState, NodeSpec
+from baton.schemas import (
+    CircuitConfig,
+    CircuitSpec,
+    CircuitState,
+    CollapseLevel,
+    NodeSpec,
+    NodeStatus,
+    TaintConfig,
+)
 from baton.state import load_state
 
 
@@ -39,6 +48,14 @@ def circuit(tmp_path, monkeypatch):
         def __init__(self, node, ssl_context=None):
             self.node = node
             self.port = node.port
+
+        routing = None
+
+        def set_backend(self, backend):
+            self.backend = backend
+
+        def set_taint_scanner(self, scanner):
+            self.scanner = scanner
 
         def set_span_exporter(self, exporter):
             self.exporter = exporter
@@ -173,8 +190,13 @@ async def test_shutdown_owner(circuit, error):
         assert manager.state == snapshot
 
 
-@pytest.mark.parametrize("apply_worker", [False, True])
-async def test_apply_during_startup(circuit, apply_worker):
+@pytest.mark.parametrize("apply_worker, slot_worker, taint", [
+    (False, False, False),
+    (True, False, False),
+    (True, True, False),
+    (True, True, True),
+])
+async def test_apply_during_startup(circuit, apply_worker, slot_worker, taint):
     manager, listeners, control = circuit
     expected = {"api": 17001}
     control.fault = "pause_api"
@@ -183,16 +205,39 @@ async def test_apply_during_startup(circuit, apply_worker):
             startup = tasks.create_task(manager.up())
             await control.binding.wait()
             if apply_worker:
-                config = CircuitConfig(name="demo", nodes=[NodeSpec(name="worker", port=17002)])
+                config = CircuitConfig(
+                    name="demo",
+                    nodes=[NodeSpec(name="worker", port=17002)],
+                    taint=TaintConfig(enabled=taint),
+                )
                 with (
                     patch.object(lifecycle, "create_span_exporter", return_value=None),
                     patch("baton.audit_sidecar.AuditSidecar", autospec=True),
                 ):
                     await manager.apply(config)
                 expected["worker"] = 17002
+                if slot_worker:
+                    with patch.object(
+                        manager._process_mgr, "start", return_value=SimpleNamespace(pid=4521)
+                    ):
+                        await manager.slot("worker", "dummy")
             control.resume.set()
         state = startup.result().model_copy(deep=True)
         saved = load_state(manager.project_dir)
+        if taint:
+            registry = manager._taint_registry
+            fingerprint = registry.all_canaries()[0].fingerprint
+            manager._log_collector.handler("api", "stdout", fingerprint)
+            assert len(registry.violations) == 1
+        assert manager.state == saved == state
+        assert state.live_nodes == (["worker"] if slot_worker else [])
+        expected_level = CollapseLevel.FULL_LIVE if slot_worker else CollapseLevel.FULL_MOCK
+        assert state.collapse_level == expected_level
+        if slot_worker:
+            worker = state.adapters["worker"]
+            assert worker.status == NodeStatus.ACTIVE
+            assert worker.service.pid == 4521
+            assert not worker.service.is_mock
         nodes = {node.name: node.port for node in manager._circuit.nodes}
         adapters = manager.adapters
         controls = manager._controls.copy()

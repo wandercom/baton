@@ -171,7 +171,13 @@ class LifecycleManager:
                     nodes=circuit.nodes + self._circuit.nodes,
                     edges=circuit.edges + self._circuit.edges,
                 )
-                state.adapters.update(self._state.adapters)
+                # Keep the runtime state and log scanner installed by apply().
+                # A service may already have been slotted while startup waited.
+                state = self._state.model_copy(update={
+                    "adapters": {**state.adapters, **self._state.adapters},
+                    "updated_at": _now_iso(),
+                })
+                log_collector = self._log_collector
 
             save_state(state, self.project_dir)
             rollback.pop_all()
