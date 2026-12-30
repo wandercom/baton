@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import yaml
 
@@ -76,6 +78,16 @@ def check_compatibility(
     return report
 
 
+class _OpenAPILoader(yaml.SafeLoader):
+    """Keep YAML 1.1 boolean aliases such as on and off as field names."""
+
+    def resolve(self, kind, value, implicit):
+        tag = super().resolve(kind, value, implicit)
+        if tag == "tag:yaml.org,2002:bool" and value.lower() not in ("true", "false"):
+            return "tag:yaml.org,2002:str"
+        return tag
+
+
 def _load_api_paths(
     base: Path, spec_path: str
 ) -> dict[str, dict[str, Any]]:
@@ -88,13 +100,12 @@ def _load_api_paths(
         return {}
     with open(full_path) as f:
         if full_path.suffix in (".yaml", ".yml"):
-            spec = yaml.safe_load(f)
+            spec = yaml.load(f, Loader=_OpenAPILoader)
         else:
             spec = json.load(f)
     if not spec or "paths" not in spec:
         return {}
 
-    components = spec.get("components", {}).get("schemas", {})
     result: dict[str, dict[str, Any]] = {}
     for path_str, methods in spec.get("paths", {}).items():
         result[path_str] = {}
@@ -102,21 +113,110 @@ def _load_api_paths(
             if method.startswith("x-") or method == "parameters":
                 continue
             result[path_str][method.upper()] = _extract_response_schema(
-                operation, components
+                operation, spec
             )
     return result
 
 
-def _extract_response_schema(operation: dict, components: dict) -> Any:
+def _local_target(spec: dict, ref: str) -> Any:
+    """Follow a JSON Pointer within this document only."""
+    if not ref.startswith("#/"):
+        return {}
+    target: Any = spec
+    for token in unquote(ref[2:]).split("/"):
+        key = token.replace("~1", "/").replace("~0", "~")
+        if isinstance(target, dict) and key in target:
+            target = target[key]
+        elif isinstance(target, list) and key.isdecimal() and int(key) < len(target):
+            target = target[int(key)]
+        else:
+            return {}
+    return target
+
+
+def _schema_types(value: str | list[str]) -> set[str]:
+    types = {value} if isinstance(value, str) else set(value)
+    if "number" in types:
+        types.add("integer")
+    return types
+
+
+def _extract_response_schema(operation: dict, spec: dict) -> Any:
     """Extract the success response schema from an operation."""
     responses = operation.get("responses", {})
     success = responses.get("200") or responses.get("201") or {}
     content = success.get("content", {}).get("application/json", {})
-    schema = content.get("schema", {})
-    if "$ref" in schema:
-        ref_name = schema["$ref"].split("/")[-1]
-        schema = components.get(ref_name, {})
-    return schema or None
+    legacy = str(spec.get("openapi", "")).startswith("3.0")
+    resolved: dict[tuple[frozenset[int], frozenset[int]], dict] = {}
+
+    def resolve(parts: list, expanded: frozenset[int] = frozenset()) -> dict | bool:
+        # Collect the constraints at one location before descending into children.
+        constraints = {}
+        visited = set()
+        while parts:
+            part = parts.pop()
+            if part is False:
+                return False
+            if not isinstance(part, dict) or id(part) in visited:
+                continue
+            visited.add(id(part))
+            if "$ref" in part:
+                parts.append(_local_target(spec, part["$ref"]))
+                if legacy:
+                    continue
+            parts.extend(part.get("allOf", []))
+            constraints[id(part)] = part
+
+        key = (frozenset(constraints), expanded)
+        if key in resolved:
+            return resolved[key]
+        result: dict = {}
+        resolved[key] = result
+        properties: dict[str, list] = {}
+        closed = []
+        required = set()
+        items = []
+        for part in constraints.values():
+            if "type" in part:
+                if "type" in result:
+                    common = _schema_types(result["type"]) & _schema_types(part["type"])
+                    result["type"] = sorted(common)
+                else:
+                    result["type"] = part["type"]
+            if part.get("additionalProperties") is False:
+                result["additionalProperties"] = False
+                closed.append(part)
+            required.update(part.get("required", []))
+            for name, child in part.get("properties", {}).items():
+                properties.setdefault(name, []).append(child)
+            if "items" in part:
+                items.append(part["items"])
+        if required:
+            result["required"] = sorted(required)
+        if properties:
+            result["properties"] = {
+                name: resolve(children)
+                for name, children in properties.items()
+                # Each closed schema only admits its own properties and patterns.
+                if all(
+                    name in part.get("properties", {})
+                    or any(re.search(pattern, name) for pattern in part.get("patternProperties", {}))
+                    for part in closed
+                )
+            }
+        if items:
+            result["items"] = resolve(items)
+        # Each alternative also has to satisfy the constraints at this location.
+        for identity, part in constraints.items():
+            if identity not in expanded and part.get("oneOf"):
+                result["oneOf"] = [
+                    resolve([*constraints.values(), branch], expanded | {identity})
+                    for branch in part["oneOf"]
+                ]
+                break
+        return result
+
+    return resolve([content.get("schema", {})]) or None
 
 
 def _compare_paths(
@@ -152,6 +252,12 @@ def _compare_paths(
                 )
 
 
+def _field_path(location: str, name: str) -> str:
+    if not name or any(char in name for char in ".[]"):
+        return f"{location}[{json.dumps(name, ensure_ascii=False)}]"
+    return f"{location}.{name}" if location else name
+
+
 def _compare_schemas(
     consumer: str,
     provider: str,
@@ -165,36 +271,70 @@ def _compare_schemas(
 
     Provider can return extra fields (structural subtyping).
     """
-    expected_type = expected.get("type")
-    actual_type = actual.get("type")
+    # Only cut cycles on the current branch. Siblings may reuse a component.
+    ancestors: frozenset[tuple[int, int]] = frozenset()
+    unconstrained: dict = {}
+    pending = [(expected, actual, "", ancestors)]
+    missing: set[str] = set()
+    while pending:
+        expected, actual, location, ancestors = pending.pop()
+        pair = (id(expected), id(actual))
+        if pair in ancestors:
+            continue
+        ancestors = ancestors | {pair}
 
-    if expected_type and actual_type and expected_type != actual_type:
-        report.add(CompatIssue(
-            consumer=consumer, provider=provider,
-            path=path, method=method, severity="error",
-            detail=f"Type mismatch: expected '{expected_type}', got '{actual_type}'",
-        ))
-        return
+        if "oneOf" in actual:
+            for branch in actual["oneOf"]:
+                if branch is not False:
+                    pending.append((expected, branch, location, ancestors))
+            continue
 
-    if expected_type == "object":
-        expected_required = set(expected.get("required", []))
-        actual_props = set(actual.get("properties", {}).keys())
-        missing = expected_required - actual_props
-        if missing:
+        expected_type = expected.get("type")
+        actual_type = actual.get("type")
+        if (
+            expected_type and actual_type
+            and not _schema_types(actual_type) <= _schema_types(expected_type)
+        ):
             report.add(CompatIssue(
                 consumer=consumer, provider=provider,
                 path=path, method=method, severity="error",
-                detail=f"Missing required properties: {missing}",
+                detail=f"Type mismatch: expected '{expected_type}', got '{actual_type}'",
             ))
+            continue
 
-    if expected_type == "array":
-        exp_items = expected.get("items", {})
-        act_items = actual.get("items", {})
-        if exp_items and act_items:
-            _compare_schemas(
-                consumer, provider, path, method,
-                exp_items, act_items, report,
-            )
+        # Object and array keywords only apply to values of the matching type.
+        types = _schema_types(actual_type) if actual_type is not None else None
+        if types is None or "object" in types:
+            actual_props = actual.get("properties", {})
+            for name in expected.get("required", []):
+                if name not in actual_props or actual_props[name] is False:
+                    missing.add(_field_path(location, name))
+            for name, child in expected.get("properties", {}).items():
+                provided = actual_props.get(name)
+                if isinstance(child, dict) and isinstance(provided, dict):
+                    pending.append((child, provided, _field_path(location, name), ancestors))
+
+        if types is not None and "array" not in types:
+            continue
+        # False forbids items. True, {} and absent items impose no constraints.
+        exp_items = expected.get("items")
+        act_items = actual.get("items", unconstrained)
+        if exp_items is False and act_items is not False:
+            report.add(CompatIssue(
+                consumer=consumer, provider=provider,
+                path=path, method=method, severity="error",
+                detail=f"Unexpected array items at {location}[]",
+            ))
+        elif isinstance(exp_items, dict) and exp_items and act_items is not False:
+            pending.append((exp_items, act_items, location + "[]", ancestors))
+
+    if missing:
+        fields = ", ".join(repr(name) for name in sorted(missing))
+        report.add(CompatIssue(
+            consumer=consumer, provider=provider,
+            path=path, method=method, severity="error",
+            detail=f"Missing required properties: {{{fields}}}",
+        ))
 
 
 @dataclass(frozen=True)
