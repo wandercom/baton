@@ -353,21 +353,32 @@ class FederationManager:
                 writer.write(request)
                 await writer.drain()
 
-                # Connection: close delimits the reply, which may span multiple reads.
-                response = bytearray()
                 async with asyncio.timeout(self._config.heartbeat_timeout_s):
-                    while len(response) < 65536:
-                        chunk = await reader.read(65536 - len(response))
-                        if not chunk:
+                    headers = await reader.readuntil(b"\r\n\r\n")
+                    remaining = 65536 - len(headers)
+                    if remaining <= 0:
+                        return None
+                    for line in headers.split(b"\r\n"):
+                        if line.lower().startswith(b"content-length:"):
+                            length = int(line.split(b":", 1)[1].strip())
+                            if not 0 <= length <= remaining:
+                                return None
+                            body = await reader.readexactly(length)
                             break
-                        response.extend(chunk)
+                    else:
+                        # Without a length, the connection close delimits the body.
+                        buffer = bytearray()
+                        while len(buffer) < remaining:
+                            chunk = await reader.read(remaining - len(buffer))
+                            if not chunk:
+                                break
+                            buffer.extend(chunk)
+                        body = bytes(buffer)
             finally:
                 writer.close()
 
-            # Parse response body
-            parts = response.split(b"\r\n\r\n", 1)
-            if len(parts) == 2:
-                data = json.loads(parts[1])
+            if body:
+                data = json.loads(body)
                 health_summary = {}
                 for name, info in data.get("nodes", {}).items():
                     health_summary[name] = info.get("health", "unknown")

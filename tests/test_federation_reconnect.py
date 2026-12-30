@@ -81,10 +81,15 @@ class _Exchange(_Buffer):
                 return
         else:
             self.reader.feed_data(reply)
+            if self.action == "late_close" and data.startswith(b"GET "):
+                asyncio.get_running_loop().call_later(0.3, self.reader.feed_eof)
+                return
         self.reader.feed_eof()
 
 
-async def _replay(actions, *, names=("a", "b"), state_factory=_make_local_state, setup=_SETUP):
+async def _replay(
+    actions, *, names=("a", "b"), state_factory=_make_local_state, setup=_SETUP, timeout=10.0,
+):
     local = ClusterIdentity(name="local", api_endpoint="local:9000")
     peers = [ClusterIdentity(name=name, api_endpoint=f"{name}:9000") for name in names]
     config = FederationConfig(
@@ -92,6 +97,7 @@ async def _replay(actions, *, names=("a", "b"), state_factory=_make_local_state,
         identity=local,
         peers=peers,
         failover_threshold=2,
+        heartbeat_timeout_s=timeout,
     )
     server = FederationServer(local, state_factory)
     manager = FederationManager(config, server, state_factory)
@@ -162,6 +168,18 @@ def test_recovery_with_fragmented_replies(recovery):
         ({"a": True}, [failover, restore]),
         ({"a": True}, [failover, restore]),
     ]
+
+
+@pytest.mark.parametrize("recovery", ["up", "late_close"])
+def test_complete_peer_state_restores_before_eof(recovery):
+    rounds = asyncio.run(_replay(
+        [recovery], names=("a",), state_factory=CircuitState, setup=("refuse", "refuse"),
+        timeout=0.1,
+    ))
+    assert rounds[-1] == (
+        {"a": True},
+        [("federated_failover", "a", 2), ("federated_restore", "a", None)],
+    )
 
 
 def test_split_heartbeat_keeps_peer_reachable():
