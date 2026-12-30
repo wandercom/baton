@@ -252,6 +252,48 @@ def test_lock_during_swap_keeps_serving(routed):
     _step(routed, "race")
 
 
+@pytest.mark.parametrize("change_route, desired", [(False, "split"), (True, "split"), (True, "header")])
+def test_reapply_routing_after_swap(routed, change_route, desired):
+    config = CircuitConfig(nodes=[NODE], routing={"n": ROUTES[desired]})
+    _finish(routed.swap("n", "sleep 62"))
+    adapter = routed.adapters["n"]
+    if change_route:
+        body = ROUTES["header"].model_dump_json().encode()
+        status, _ = routed._controls["n"]._handle_set_routing(body)
+        assert status == 200
+        assert adapter.routing == ROUTES["header"]
+
+    expected = ROUTES[desired].model_dump(mode="json")
+    for _ in range(2):
+        _finish(routed.apply(config))
+        assert adapter.routing == ROUTES[desired]
+        assert load_state(routed.project_dir).adapters["n"].routing_config == expected
+        assert _show(routed.project_dir) == expected
+
+
+@pytest.mark.parametrize("other", ["peer", "n__swap"])
+def test_rejected_swap_preserves_node_added_during_startup(routed, other):
+    swap = routed.swap("n", "sleep 62")
+    assert swap.send(None) is None
+    config = CircuitConfig(
+        nodes=[NODE, NodeSpec(name=other, port=17002)],
+        routing={"n": ROUTES["split"]},
+    )
+    _finish(routed.apply(config))
+    slot = routed.slot(other, "sleep 63")
+    assert slot.send(None) is None
+    child = routed._process_mgr.processes[other]
+    routed.lock_routing("n")
+    with pytest.raises(RuntimeError, match="locked"):
+        _finish(swap)
+    _finish(slot)
+
+    assert _probe(routed.adapters["n"]) == 200
+    assert child.process.returncode is None
+    assert routed._process_mgr.get_pid(other) == child.pid == 3
+    assert load_state(routed.project_dir).adapters[other].service.pid == child.pid
+
+
 @pytest.mark.parametrize("other", ["peer", "n__swap"])
 @pytest.mark.parametrize("interrupt", ["lock", "cancel"])
 def test_interrupted_swap_preserves_concurrent_slot(project_dir: Path, offline, other, interrupt):

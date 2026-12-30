@@ -407,7 +407,9 @@ class LifecycleManager:
         except (Exception, asyncio.CancelledError):
             if draining:
                 adapter.resume()
-            await self._process_mgr.stop(temp_name)
+            # A newly added node may have taken the candidate's name.
+            if self._process_mgr.processes.get(temp_name) is info:
+                await self._process_mgr.stop(temp_name)
             raise
 
         # Stop old process
@@ -770,7 +772,10 @@ class LifecycleManager:
         current_state = load_state(self.project_dir)
         desired_spec = config.to_circuit_spec()
 
-        actions = _compute_convergence_actions(config, desired_spec, current_state, self._circuit)
+        actions = _compute_convergence_actions(
+            config, desired_spec, current_state, self._circuit,
+            live_routing={name: adapter.routing for name, adapter in self._adapters.items()},
+        )
 
         for action_type, data in actions:
             if action_type == "boot":
@@ -1073,6 +1078,7 @@ def _compute_convergence_actions(
     desired: CircuitSpec,
     current_state: CircuitState | None,
     current_circuit: CircuitSpec | None,
+    live_routing: dict[str, RoutingConfig | None] | None = None,
 ) -> list[tuple[str, dict]]:
     """Compute the actions needed to converge from current state to desired config.
 
@@ -1145,7 +1151,9 @@ def _compute_convergence_actions(
             continue
         current_routing = adapter_state.routing_config
         desired_dump = desired_routing.model_dump()
-        if current_routing != desired_dump:
+        # Control requests can change live routing without updating saved state.
+        live = (live_routing or {}).get(node_name, desired_routing)
+        if current_routing != desired_dump or live != desired_routing:
             actions.append(("update_routing", {
                 "node_name": node_name,
                 "routing_config": desired_routing,
@@ -1156,6 +1164,8 @@ def _compute_convergence_actions(
         name for name, a in current_state.adapters.items()
         if a.routing_config is not None
     }
+    if live_routing:
+        current_routed.update(name for name, route in live_routing.items() if route is not None)
     desired_routed = set(config.routing.keys())
     for node_name in current_routed - desired_routed:
         actions.append(("clear_routing", {"node_name": node_name}))
