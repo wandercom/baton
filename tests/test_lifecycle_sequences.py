@@ -1,0 +1,159 @@
+"""Replay lifecycle failures without opening sockets or signalling processes."""
+
+import asyncio
+import os
+import random
+import signal
+from argparse import Namespace
+from unittest.mock import patch
+
+import pytest
+
+from baton import lifecycle
+from baton.cli import _cmd_down
+from baton.config import save_circuit
+from baton.schemas import CircuitSpec, CircuitState, NodeSpec
+from baton.state import load_state
+
+
+@pytest.fixture
+def circuit(tmp_path, monkeypatch):
+    node = NodeSpec(name="api", port=17001, management_port=27001)
+    save_circuit(CircuitSpec(name="demo", nodes=[node]), tmp_path)
+    listeners = {}
+
+    class Listener:
+        async def start(self):
+            # Allow competing starts to reach the bind before either completes.
+            await asyncio.sleep(0)
+            if self.port in listeners:
+                raise OSError(f"port {self.port} in use")
+            listeners[self.port] = self
+
+        async def stop(self):
+            if listeners.get(self.port) is self:
+                del listeners[self.port]
+
+    class Adapter(Listener):
+        def __init__(self, node):
+            self.node = node
+            self.port = node.port
+
+        async def drain(self, timeout):
+            pass
+
+    class Control(Listener):
+        fault = None
+
+        def __init__(self, adapter, security):
+            self.adapter = adapter
+            self.port = adapter.node.management_port
+
+        async def start(self):
+            assert listeners[17001] is self.adapter
+            if self.fault == "bind_error":
+                raise OSError("control bind failed")
+            if self.fault == "cancel":
+                asyncio.current_task().cancel()
+                await asyncio.sleep(0)
+            await super().start()
+
+    monkeypatch.setattr(lifecycle, "Adapter", Adapter)
+    monkeypatch.setattr(lifecycle, "AdapterControlServer", Control)
+    return lifecycle.LifecycleManager(tmp_path), listeners, Control
+
+
+async def replay(circuit, actions, seed):
+    manager, listeners, control_type = circuit
+    owners = {}
+    snapshot = None
+
+    for index, action in enumerate(actions):
+        try:
+            denied_code = None
+            if action == "down":
+                await manager.down()
+                owners = {}
+                snapshot = None
+            elif action == "invalid":
+                with pytest.raises(ValueError, match="missing"):
+                    await manager.slot("missing", "unused")
+            elif action == "deny":
+                with patch("os.kill", side_effect=PermissionError) as kill:
+                    denied_code = await _cmd_down(Namespace(dir=manager.project_dir))
+                kill.assert_any_call(os.getpid(), signal.SIGTERM)
+            elif action in ("bind_error", "cancel"):
+                with patch.object(control_type, "fault", action):
+                    if action == "cancel":
+                        # Cancel a child task so the replay can inspect cleanup.
+                        with pytest.raises(asyncio.CancelledError):
+                            await asyncio.create_task(manager.up())
+                    else:
+                        with pytest.raises(OSError, match="control bind failed"):
+                            await manager.up()
+            else:
+                assert action in ("up", "race")
+                attempts = 2 if action == "race" else 1
+                results = await asyncio.gather(
+                    *(manager.up() for _ in range(attempts)), return_exceptions=True
+                )
+                successes = [r for r in results if isinstance(r, CircuitState)]
+                assert len(successes) == (0 if owners else 1), results
+                assert all(isinstance(r, (CircuitState, OSError, RuntimeError)) for r in results)
+                if successes:
+                    owners = listeners.copy()
+                    snapshot = successes[0].model_copy(deep=True)
+                    assert set(owners) == {17001, 27001}
+                    assert owners[27001].adapter is owners[17001]
+                    assert snapshot.owner_pid == os.getpid()
+
+            saved = load_state(manager.project_dir)
+            if action == "deny":
+                failed = isinstance(denied_code, int) and denied_code != 0
+                assert (failed, saved) == (True, snapshot), f"down returned {denied_code!r}"
+            expected = {"api"} if owners else set()
+            assert listeners == owners
+            assert manager.adapters == ({"api": owners[17001]} if owners else {})
+            assert manager._controls == ({"api": owners[27001]} if owners else {})
+            assert set(manager.state.adapters if manager.state else ()) == expected
+            assert set(saved.adapters if saved else ()) == expected
+            if snapshot is not None:
+                assert manager.state == saved == snapshot
+        except (Exception, asyncio.CancelledError, pytest.fail.Exception) as error:
+            error.add_note(f"seed={seed}, actions={actions[:index + 1]}")
+            raise
+
+
+@pytest.mark.parametrize("actions", [
+    ("up", "deny"),
+    ("bind_error",),
+    ("cancel",),
+    ("up", "up"),
+])
+async def test_lifecycle_regression(circuit, actions):
+    await replay(circuit, actions, seed="minimal")
+
+
+def weighted_actions(seed):
+    rng = random.Random(seed)
+    running = False
+    actions = []
+    for _ in range(50):
+        # Inject control faults only when the adapter port is available.
+        weights = {"up": 4, "down": 5, "race": 2, "invalid": 1}
+        if running:
+            weights["deny"] = 3
+        else:
+            weights.update(bind_error=3, cancel=3)
+        action = rng.choices(list(weights), weights=list(weights.values()))[0]
+        actions.append(action)
+        if action in ("up", "race"):
+            running = True
+        elif action == "down":
+            running = False
+    return actions
+
+
+@pytest.mark.parametrize("seed", range(10))
+async def test_lifecycle_sequence(circuit, seed):
+    await replay(circuit, weighted_actions(seed), seed)
