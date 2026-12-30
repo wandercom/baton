@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from baton.circuit import add_edge, add_node, remove_edge, remove_node, set_contract
-from baton.config import CONFIG_FILENAME, load_circuit, load_circuit_config, save_circuit, save_circuit_config, _serialize_circuit_config
+from baton.config import CONFIG_FILENAME, load_circuit, load_circuit_config, save_circuit, save_circuit_config, _serialize_circuit_config, _write_yaml
 from baton.schemas import AdapterState, CircuitSpec, CollapseLevel, NodeStatus, ServiceSlot, service_port_for
 from baton.state import ensure_baton_dir, load_circuit_spec, load_state, save_state
 
@@ -1942,7 +1942,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 def _cmd_apply_dry_run(args: argparse.Namespace) -> int:
     """Show what baton apply would do without actually doing it."""
-    from baton.lifecycle import _compute_convergence_actions
+    from baton.lifecycle import _can_reuse, _compute_convergence_actions, _runtime_digest
 
     project_dir = Path(args.dir)
     config = load_circuit_config(project_dir)
@@ -1953,6 +1953,10 @@ def _cmd_apply_dry_run(args: argparse.Namespace) -> int:
     current_circuit = load_circuit_spec(project_dir)
 
     actions = _compute_convergence_actions(config, desired, current_state, current_circuit)
+    if not actions and config.deploy.provider == "local" and current_state and current_circuit:
+        digest = _runtime_digest(config, args.adapter_host, args.mock_host)
+        if not _can_reuse(current_state, current_circuit, desired, digest):
+            actions = [("boot", {})]
 
     if not actions:
         print("No changes needed. Circuit is already converged.")
@@ -2009,7 +2013,7 @@ async def _cmd_apply(args: argparse.Namespace) -> int:
         print(f"Note: TLS mode is '{config.security.tls.mode}'", file=sys.stderr)
 
     mgr = LifecycleManager(project_dir)
-    state = await mgr.apply(config, adapter_host=args.adapter_host)
+    state = await mgr.apply(config, adapter_host=args.adapter_host, mock_host=args.mock_host)
 
     if config.deploy.provider == "local" and state.adapters and not mgr.adapters:
         print("No changes needed. Circuit is already converged.")
@@ -2081,13 +2085,12 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
     exported = config.model_copy(update={"routing": routing})
     data = _serialize_circuit_config(exported)
-    output = _yaml.dump(data, default_flow_style=False, sort_keys=False)
 
     if args.output:
-        Path(args.output).write_text(output)
+        _write_yaml(Path(args.output), data)
         print(f"Exported to {args.output}")
     else:
-        print(output, end="")
+        print(_yaml.dump(data, default_flow_style=False, sort_keys=False), end="")
 
     return 0
 

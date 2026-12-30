@@ -243,3 +243,65 @@ def test_export_reapply_sequences(project_dir, capsys):
                     assert adapter._telemetry_rules == (telemetry.classes if telemetry else [])
                 assert _plan(directory) == [], context
     assert time.monotonic() - started < 30
+
+
+def test_fresh_apply_exits_without_startup_or_wait(project_dir, capsys):
+    _start(project_dir, 0)
+    _export(project_dir, capsys, "in_place")
+    with (
+        patch.object(lifecycle.Adapter, "start") as start,
+        patch("baton.collapse.build_mock_server") as build,
+        patch.object(cli.asyncio, "get_running_loop") as loop,
+    ):
+        assert "No changes needed" in _command(project_dir, capsys, "apply")
+        start.assert_not_called()
+        build.assert_not_called()
+        loop.assert_not_called()
+
+
+def test_dead_owner_requires_boot(project_dir, capsys):
+    _start(project_dir, 0)
+    with patch("os.kill", side_effect=ProcessLookupError):
+        assert "BOOT" in _command(project_dir, capsys, "apply", "--dry-run")
+        fresh = LifecycleManager(project_dir)
+        _run_now(fresh.apply(load_circuit_config(project_dir)))
+        assert "n" in fresh.adapters
+
+
+@pytest.mark.parametrize("change", ["audit", "telemetry", "otlp", "adapter_host", "mock_host"])
+def test_runtime_change_requires_boot(project_dir, capsys, change):
+    _start(project_dir, 0)
+    path = project_dir / CONFIG_FILENAME
+    data = yaml.safe_load(path.read_text())
+    args = []
+    hosts = {}
+    if change == "audit":
+        data["audit_channel"] = {"port": 9123}
+    elif change == "telemetry":
+        data["nodes"][0]["telemetry"] = {"classes": [{"match": "GET /p", "class": "read"}]}
+    elif change == "otlp":
+        data["observability"] = {"otlp_enabled": False}
+    else:
+        args = ["--" + change.replace("_", "-"), "0.0.0.0"]
+        hosts[change] = "0.0.0.0"
+    path.write_text(yaml.safe_dump(data))
+    assert "BOOT" in _command(project_dir, capsys, "apply", "--dry-run", *args)
+    fresh = LifecycleManager(project_dir)
+    _run_now(fresh.apply(load_circuit_config(project_dir), **hosts))
+    assert "n" in fresh.adapters
+    assert "No changes needed" in _command(project_dir, capsys, "apply", *args)
+
+
+def test_interrupted_in_place_write_preserves_yaml(project_dir, capsys):
+    _start(project_dir, 6)
+    path = project_dir / CONFIG_FILENAME
+    before = path.read_bytes()
+
+    def interrupt(data, stream, **kwargs):
+        stream.write("name: partial")
+        stream.flush()
+        raise KeyboardInterrupt
+
+    with patch.object(yaml, "dump", interrupt):
+        _command(project_dir, capsys, "export", "--output", str(path), expected=130)
+    assert path.read_bytes() == before

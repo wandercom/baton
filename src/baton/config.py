@@ -69,7 +69,11 @@ def load_circuit(project_dir: str | Path) -> CircuitSpec:
 def save_circuit(circuit: CircuitSpec, project_dir: str | Path) -> None:
     """Save CircuitSpec to baton.yaml in the given directory."""
     path = Path(project_dir) / CONFIG_FILENAME
-    data = _serialize_circuit(circuit)
+    _write_yaml(path, _serialize_circuit(circuit))
+
+
+def _write_yaml(path: Path, data: dict) -> None:
+    """Replace YAML only after the complete document has been written."""
     try:
         mode = stat.S_IMODE(path.stat().st_mode)
     except FileNotFoundError:

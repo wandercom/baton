@@ -414,6 +414,7 @@ class CircuitState(BaseModel):
     mock_pid: int = 0
     custodian_pid: int = 0
     owner_pid: int = 0
+    runtime_digest: str = ""
     started_at: str = ""
     updated_at: str = ""
 

@@ -727,7 +727,9 @@ class LifecycleManager:
         save_state(state, self.project_dir)
         return state
 
-    async def apply(self, config: CircuitConfig, adapter_host: str = "127.0.0.1") -> CircuitState:
+    async def apply(
+        self, config: CircuitConfig, adapter_host: str = "127.0.0.1", mock_host: str = "127.0.0.1",
+    ) -> CircuitState:
         """Converge running state to match the declarative CircuitConfig.
 
         1. No running state -> boot circuit + apply routing
@@ -742,13 +744,14 @@ class LifecycleManager:
         current_state = load_state(self.project_dir)
         desired_spec = config.to_circuit_spec()
 
+        runtime_digest = _runtime_digest(config, adapter_host, mock_host)
         current_circuit = self._circuit
         if current_circuit is None and current_state and current_state.adapters:
             current_circuit = load_circuit_spec(self.project_dir)
 
         actions = _compute_convergence_actions(config, desired_spec, current_state, current_circuit)
         if self._circuit is None and current_circuit is not None and current_state is not None:
-            if not actions and current_circuit == desired_spec:
+            if not actions and _can_reuse(current_state, current_circuit, desired_spec, runtime_digest):
                 self._state = current_state
                 return current_state
             # A fresh manager has no local adapters to update incrementally.
@@ -839,7 +842,7 @@ class LifecycleManager:
             elif action_type == "reboot":
                 # Topology changed -- tear down and reboot
                 await self.down()
-                return await self.apply(config)
+                return await self.apply(config, adapter_host, mock_host)
 
             elif action_type == "add_node":
                 node = data["node"]
@@ -930,6 +933,7 @@ class LifecycleManager:
 
         # Apply routing from config
         if actions and actions[0][0] == "boot":
+            self._state.runtime_digest = runtime_digest
             for node_name, routing_config in config.routing.items():
                 adapter = self._adapters.get(node_name)
                 if adapter:
@@ -1048,6 +1052,36 @@ class LifecycleManager:
             f"Seeded {len(canaries)} canary data points for [{node_name}] "
             f"(boundary: {sorted(allowed)})"
         )
+
+
+def _runtime_digest(config: CircuitConfig, adapter_host: str, mock_host: str) -> str:
+    """Track boot settings without persisting sensitive configuration values."""
+    import hashlib
+    import json
+
+    settings = config.model_dump(mode="json", exclude={"name", "version", "nodes", "edges", "routing"})
+    settings.update(adapter_host=adapter_host, mock_host=mock_host)
+    return hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
+
+
+def _can_reuse(
+    state: CircuitState, current: CircuitSpec, desired: CircuitSpec, runtime_digest: str,
+) -> bool:
+    """Saved topology alone does not establish that its owner is still serving."""
+    import os
+
+    if current != desired or state.runtime_digest != runtime_digest:
+        return False
+    if state.owner_pid <= 0 or set(state.adapters) != {n.name for n in desired.nodes}:
+        return False
+    try:
+        os.kill(state.owner_pid, 0)
+    except (ProcessLookupError, OverflowError):
+        return False
+    except PermissionError:
+        # The process exists but belongs to another user.
+        return True
+    return True
 
 
 def _compute_convergence_actions(
