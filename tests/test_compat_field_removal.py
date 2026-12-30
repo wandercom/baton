@@ -411,3 +411,39 @@ def test_literal_and_nested_field_names(tmp_path: Path):
     assert not report.compatible
     issue, = report.issues
     assert _missing_fields(issue.detail) == {'["data.id"]', "data.id"}
+
+
+@pytest.mark.parametrize("referenced", [False, True])
+@pytest.mark.parametrize("removed", [False, True])
+def test_closed_array_item_with_allof(tmp_path: Path, referenced: bool, removed: bool):
+    def write(name, item, schemas=None):
+        schema = {**_rows(item), "minItems": 1}
+        paths = {"/x": {"get": _operation("200", schema)}}
+        spec = {"openapi": "3.1.0", "paths": paths}
+        if schemas:
+            spec["components"] = {"schemas": schemas}
+        (tmp_path / name).write_text(json.dumps(spec))
+        return name
+
+    fields = {"id": {"type": "string"}}
+    required = {"type": "object", "required": ["id"], "properties": fields}
+    if referenced:
+        ref = {"$ref": "#/components/schemas/Item"}
+        expected = write("expected.json", ref, {"Item": required})
+    else:
+        expected = write("expected.json", required)
+    actual = write("actual.json", {
+        "type": "object",
+        "properties": {} if removed else fields,
+        "additionalProperties": False,
+        "allOf": [{"properties": fields}],
+    })
+    report = _compare(tmp_path, actual, expected)
+    if removed:
+        assert not report.compatible
+        issue, = report.issues
+        assert (issue.consumer, issue.path, issue.method) == ("viewer", "/x", "GET")
+        assert _missing_fields(issue.detail) == {"[].id"}
+    else:
+        assert report.compatible
+        assert report.issues == []

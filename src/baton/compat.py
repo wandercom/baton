@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -172,6 +173,7 @@ def _extract_response_schema(operation: dict, spec: dict) -> Any:
         result: dict = {}
         resolved[key] = result
         properties: dict[str, list] = {}
+        closed = []
         required = set()
         items = []
         for part in constraints.values():
@@ -183,6 +185,7 @@ def _extract_response_schema(operation: dict, spec: dict) -> Any:
                     result["type"] = part["type"]
             if part.get("additionalProperties") is False:
                 result["additionalProperties"] = False
+                closed.append(part)
             required.update(part.get("required", []))
             for name, child in part.get("properties", {}).items():
                 properties.setdefault(name, []).append(child)
@@ -192,7 +195,14 @@ def _extract_response_schema(operation: dict, spec: dict) -> Any:
             result["required"] = sorted(required)
         if properties:
             result["properties"] = {
-                name: resolve(children) for name, children in properties.items()
+                name: resolve(children)
+                for name, children in properties.items()
+                # Each closed schema only admits its own properties and patterns.
+                if all(
+                    name in part.get("properties", {})
+                    or any(re.search(pattern, name) for pattern in part.get("patternProperties", {}))
+                    for part in closed
+                )
             }
         if items:
             result["items"] = resolve(items)
