@@ -276,6 +276,44 @@ def test_exact_latency_limit_promotes(rollout):
     assert rollout.adapter.routing.targets[1].weight == 25
 
 
+@pytest.mark.parametrize("standby", [False, True])
+def test_rollback_after_promotion_with_optional_standby(rollout, standby):
+    targets = [
+        RoutingTarget(name="stable", port=39500, weight=90),
+        RoutingTarget(name="canary", port=39501, weight=10),
+    ]
+    if standby:
+        targets.append(RoutingTarget(name="standby", port=39502, weight=0))
+    route = RoutingConfig(strategy=RoutingStrategy.CANARY, targets=targets)
+    status, _ = rollout.control._handle_set_routing(route.model_dump_json().encode())
+    assert status == 200
+    controller = CanaryController(
+        rollout.adapter, NODE.name, rollout.manager, project_dir=rollout.root
+    )
+
+    rollout.inject("limit")
+    controller._evaluate()
+    assert [t.weight for t in rollout.adapter.routing.targets] == [75, 25]
+    rollout.inject("spike")
+    controller._evaluate()
+    assert controller.outcome == "rolled_back"
+    current = rollout.adapter.routing
+    assert [t.weight for t in current.targets] == [100, 0]
+    saved = load_state(rollout.root)
+    assert saved is not None
+    assert saved.adapters[NODE.name].routing_config == current.model_dump()
+    assert [e["type"] for e in read_jsonl(rollout.root, EVENTS_FILE)] == [
+        EventType.CANARY_PROMOTE,
+        EventType.FAILURE_DETECTED,
+        EventType.CANARY_ROLLBACK,
+    ]
+    with patch("baton.adapter.random.randint", side_effect=range(1, 101)):
+        for _draw in range(100):
+            backend, _ = rollout.adapter._select_backend_named()
+            assert backend is not None
+            assert (backend.host, backend.port) == ("127.0.0.1", 39500)
+
+
 def test_single_tail_sample_above_limit_rolls_back(rollout):
     rollout.step("tail")
     rollout.step("tick")

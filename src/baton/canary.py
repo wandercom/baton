@@ -273,8 +273,15 @@ class CanaryController:
     @staticmethod
     def _rollout_endpoints(routing: RoutingConfig | None) -> dict[str, tuple[str, int]]:
         """Identify each endpoint by role, independent of weights and the stable label."""
-        if routing is None or routing.strategy != RoutingStrategy.CANARY or len(routing.targets) != 2:
+        if routing is None or routing.strategy != RoutingStrategy.CANARY:
             return {}
+        if len(routing.targets) > 2:
+            # Promotion keeps only the named stable and canary targets.
+            return {
+                t.name: (t.host, t.port)
+                for t in routing.targets
+                if t.name in ("stable", "canary")
+            }
         endpoints = {
             "canary" if t.name == "canary" else "stable": (t.host, t.port)
             for t in routing.targets
@@ -288,6 +295,7 @@ class CanaryController:
         if (
             routing is None
             or routing.locked
+            or len(routing.targets) != 2
             or not self._original_endpoints
             or self._rollout_endpoints(routing) != self._original_endpoints
         ):
