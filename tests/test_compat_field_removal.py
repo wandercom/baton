@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import random
-import re
 import time
+from ast import literal_eval
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
@@ -14,7 +14,7 @@ import pytest
 
 from baton.compat import check_compatibility
 from baton.schemas import DependencySpec, ServiceManifest
-from tests.test_compat_contract_edges import _contract, _operation
+from tests.test_compat_contract_edges import _compare, _contract, _operation
 
 ROUTES = {"/flat": "GET", "/rows": "POST", "/box": "GET", "/linked": "GET"}
 FIELDS = ("code", "tag", "spare")
@@ -134,7 +134,8 @@ class _Case:
                 for path, offered in self.fields.items():
                     missing = self.needs[name] - offered
                     if missing:
-                        expected[name, path] = missing
+                        prefix = {"/flat": "", "/box": "data."}.get(path, "[].")
+                        expected[name, path] = {prefix + key for key in missing}
 
         original = deepcopy((self.provider, clients))
         files = self.snapshot()
@@ -176,7 +177,7 @@ class _Case:
                 assert issue.severity == "error"
                 assert issue.path in ROUTES
                 assert issue.method == ROUTES[issue.path]
-                actual[pair] = set(re.findall(r"\w+", issue.detail)).intersection(FIELDS)
+                actual[pair] = _missing_fields(issue.detail)
             assert actual == expected
             assert report.compatible is (not expected)
 
@@ -219,3 +220,127 @@ def test_field_changes(tmp_path: Path):
                 failures.append((seed, step, action, str(error)))
     assert time.monotonic() - start < 30
     assert not failures, failures[0]
+
+
+def _missing_fields(detail: str) -> set[str]:
+    prefix = "Missing required properties: "
+    assert detail.startswith(prefix)
+    fields = literal_eval(detail[len(prefix):])
+    assert isinstance(fields, set)
+    return fields
+
+
+def _check_response(tmp_path, actual, expected, schemas=None, version="3.1.0"):
+    def write(name, schema):
+        path = tmp_path / name
+        paths = {"/items": {"get": _operation("200", schema)}}
+        _contract(path, paths, schemas)
+        spec = json.loads(path.read_text())
+        spec["openapi"] = version
+        path.write_text(json.dumps(spec))
+        return name
+
+    return _compare(tmp_path, write("actual.json", actual), write("expected.json", expected))
+
+
+def _rows(items):
+    return {"type": "array", "items": items}
+
+
+@pytest.mark.parametrize("items", [True, {}, False])
+def test_unconstrained_items(tmp_path: Path, items):
+    assert _check_response(tmp_path, _rows(items), _rows(items)).compatible
+    required = {"type": "object", "required": ["id"]}
+    report = _check_response(tmp_path, _rows(items), _rows(required))
+    if items is False:
+        assert report.compatible
+    else:
+        assert not report.compatible
+        issue, = report.issues
+        assert _missing_fields(issue.detail) == {"[].id"}
+
+
+def test_composed_fields(tmp_path: Path):
+    field = {"type": "object", "properties": {"id": {"type": "string"}}}
+    required = {"type": "object", "required": ["id"]}
+    actual = {"type": "object", "allOf": [field]}
+    assert _check_response(tmp_path, actual, required).compatible
+    expected = {"type": "object", "allOf": [field, required]}
+    report = _check_response(tmp_path, {"type": "object"}, expected)
+    assert not report.compatible
+    issue, = report.issues
+    assert _missing_fields(issue.detail) == {"id"}
+
+
+def test_nested_numeric_subtype(tmp_path: Path):
+    integer = _rows({"type": "integer"})
+    number = _rows({"type": "number"})
+    assert _check_response(tmp_path, integer, number).compatible
+    assert not _check_response(tmp_path, number, integer).compatible
+
+
+@pytest.mark.parametrize("version", ["3.0.3", "3.1.0"])
+def test_path_reference_and_siblings(tmp_path: Path, version: str):
+    ref = "#/paths/~1items/get/responses/200/content/application~1json/schema/properties/base"
+    base = {"type": "object", "required": ["id"]}
+    linked = {"$ref": ref, "required": ["extra"]}
+    expected = {"type": "object", "properties": {"base": base, "rows": _rows(linked)}}
+    actual = {"type": "object", "properties": {"rows": _rows({"type": "object"})}}
+    report = _check_response(tmp_path, actual, expected, version=version)
+    assert not report.compatible
+    issue, = report.issues
+    missing = {"rows[].id"}
+    if version == "3.1.0":
+        missing.add("rows[].extra")
+    assert _missing_fields(issue.detail) == missing
+
+
+def test_shared_untyped_item_fields(tmp_path: Path):
+    keys = ("buyer", "order")
+    ref = {"$ref": "#/components/schemas/Item"}
+    schemas = {"Item": {"required": ["id"], "properties": {"id": {"type": "string"}}}}
+    expected = {"type": "object", "properties": {key: _rows(ref) for key in keys}}
+    empty = {"$ref": "#/components/schemas/Empty"}
+    schemas["Empty"] = {"type": "object", "properties": {}}
+    actual = {"type": "object", "properties": {key: _rows(empty) for key in keys}}
+    report = _check_response(tmp_path, actual, expected, schemas)
+    assert not report.compatible
+    issue, = report.issues
+    assert _missing_fields(issue.detail) == {"buyer[].id", "order[].id"}
+
+
+def test_composed_requirements(tmp_path: Path):
+    expected = {"allOf": [{"required": ["id"]}]}
+    report = _check_response(tmp_path, {"type": "object"}, expected)
+    assert not report.compatible
+    issue, = report.issues
+    assert _missing_fields(issue.detail) == {"id"}
+
+
+def test_reference_siblings_ignored_in_30(tmp_path: Path):
+    schemas = {"Item": {"type": "object"}}
+    linked = {"$ref": "#/components/schemas/Item", "required": ["extra"]}
+    report = _check_response(tmp_path, {"type": "object"}, linked, schemas, "3.0.3")
+    assert report.compatible
+
+
+def test_shared_object_paths(tmp_path: Path):
+    keys = ("buyer", "order")
+    schemas = {"Item": {"type": "object", "required": ["id"]}, "Empty": {"type": "object"}}
+
+    def response(name):
+        ref = {"$ref": f"#/components/schemas/{name}"}
+        return {"type": "object", "properties": dict.fromkeys(keys, ref)}
+
+    report = _check_response(tmp_path, response("Empty"), response("Item"), schemas)
+    assert not report.compatible
+    issue, = report.issues
+    assert _missing_fields(issue.detail) == {"buyer.id", "order.id"}
+
+
+def test_recursive_items_without_provider_constraints(tmp_path: Path):
+    ref = {"$ref": "#/components/schemas/Rows"}
+    schemas = {"Rows": _rows(ref)}
+    report = _check_response(tmp_path, {"type": "array"}, ref, schemas)
+    assert report.compatible
+    assert report.issues == []

@@ -10,10 +10,10 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import yaml
 
-from baton.mock import _resolve_ref
 from baton.schemas import ServiceManifest
 
 
@@ -95,7 +95,6 @@ def _load_api_paths(
     if not spec or "paths" not in spec:
         return {}
 
-    components = spec.get("components", {}).get("schemas", {})
     result: dict[str, dict[str, Any]] = {}
     for path_str, methods in spec.get("paths", {}).items():
         result[path_str] = {}
@@ -103,34 +102,91 @@ def _load_api_paths(
             if method.startswith("x-") or method == "parameters":
                 continue
             result[path_str][method.upper()] = _extract_response_schema(
-                operation, components
+                operation, spec
             )
     return result
 
 
-def _extract_response_schema(operation: dict, components: dict) -> Any:
+def _local_target(spec: dict, ref: str) -> Any:
+    """Follow a JSON Pointer within this document only."""
+    if not ref.startswith("#/"):
+        return {}
+    target: Any = spec
+    for token in unquote(ref[2:]).split("/"):
+        key = token.replace("~1", "/").replace("~0", "~")
+        if isinstance(target, dict) and key in target:
+            target = target[key]
+        elif isinstance(target, list) and key.isdecimal() and int(key) < len(target):
+            target = target[int(key)]
+        else:
+            return {}
+    return target
+
+
+def _schema_types(value: str | list[str]) -> set[str]:
+    types = {value} if isinstance(value, str) else set(value)
+    if "number" in types:
+        types.add("integer")
+    return types
+
+
+def _extract_response_schema(operation: dict, spec: dict) -> Any:
     """Extract the success response schema from an operation."""
     responses = operation.get("responses", {})
     success = responses.get("200") or responses.get("201") or {}
     content = success.get("content", {}).get("application/json", {})
-    resolved: dict[int, dict] = {}
+    legacy = str(spec.get("openapi", "")).startswith("3.0")
+    resolved: dict[frozenset[int], dict] = {}
 
-    def resolve(schema: dict) -> dict:
-        # Cache before descending so recursive components share one copy.
-        if id(schema) in resolved:
-            return resolved[id(schema)]
-        result = _resolve_ref(schema, {"schemas": components}).copy()
-        resolved[id(schema)] = result
-        if isinstance(result.get("items"), dict):
-            result["items"] = resolve(result["items"])
-        if "properties" in result:
+    def resolve(parts: list) -> dict | bool:
+        # Collect the constraints at one location before descending into children.
+        constraints = {}
+        visited = set()
+        while parts:
+            part = parts.pop()
+            if part is False:
+                return False
+            if not isinstance(part, dict) or id(part) in visited:
+                continue
+            visited.add(id(part))
+            if "$ref" in part:
+                parts.append(_local_target(spec, part["$ref"]))
+                if legacy:
+                    continue
+            parts.extend(part.get("allOf", []))
+            constraints[id(part)] = part
+
+        key = frozenset(constraints)
+        if key in resolved:
+            return resolved[key]
+        result: dict = {}
+        resolved[key] = result
+        properties: dict[str, list] = {}
+        required = set()
+        items = []
+        for part in constraints.values():
+            if "type" in part:
+                if "type" in result:
+                    common = _schema_types(result["type"]) & _schema_types(part["type"])
+                    result["type"] = sorted(common)
+                else:
+                    result["type"] = part["type"]
+            required.update(part.get("required", []))
+            for name, child in part.get("properties", {}).items():
+                properties.setdefault(name, []).append(child)
+            if "items" in part:
+                items.append(part["items"])
+        if required:
+            result["required"] = sorted(required)
+        if properties:
             result["properties"] = {
-                key: resolve(value) if isinstance(value, dict) else value
-                for key, value in result["properties"].items()
+                name: resolve(children) for name, children in properties.items()
             }
+        if items:
+            result["items"] = resolve(items)
         return result
 
-    return resolve(content.get("schema", {})) or None
+    return resolve([content.get("schema", {})]) or None
 
 
 def _compare_paths(
@@ -179,19 +235,24 @@ def _compare_schemas(
 
     Provider can return extra fields (structural subtyping).
     """
-    pending = [(expected, actual)]
-    seen: set[tuple[int, int]] = set()
+    # Only cut cycles on the current branch. Siblings may reuse a component.
+    ancestors: frozenset[tuple[int, int]] = frozenset()
+    unconstrained: dict = {}
+    pending = [(expected, actual, "", ancestors)]
     missing: set[str] = set()
     while pending:
-        expected, actual = pending.pop()
+        expected, actual, location, ancestors = pending.pop()
         pair = (id(expected), id(actual))
-        if pair in seen:
+        if pair in ancestors:
             continue
-        seen.add(pair)
+        ancestors = ancestors | {pair}
 
         expected_type = expected.get("type")
         actual_type = actual.get("type")
-        if expected_type and actual_type and expected_type != actual_type:
+        if (
+            expected_type and actual_type
+            and not _schema_types(actual_type) <= _schema_types(expected_type)
+        ):
             report.add(CompatIssue(
                 consumer=consumer, provider=provider,
                 path=path, method=method, severity="error",
@@ -199,26 +260,34 @@ def _compare_schemas(
             ))
             continue
 
-        if expected_type == "object":
-            expected_props = expected.get("properties", {})
-            actual_props = actual.get("properties", {})
-            missing.update(set(expected.get("required", [])) - actual_props.keys())
-            for key, child in expected_props.items():
-                offered = actual_props.get(key)
-                if isinstance(child, dict) and isinstance(offered, dict):
-                    pending.append((child, offered))
+        prefix = f"{location}." if location else ""
+        actual_props = actual.get("properties", {})
+        for name in expected.get("required", []):
+            if name not in actual_props or actual_props[name] is False:
+                missing.add(prefix + name)
+        for name, child in expected.get("properties", {}).items():
+            provided = actual_props.get(name)
+            if isinstance(child, dict) and isinstance(provided, dict):
+                pending.append((child, provided, prefix + name, ancestors))
 
-        if expected_type == "array":
-            exp_items = expected.get("items", {})
-            act_items = actual.get("items", {})
-            if exp_items and act_items:
-                pending.append((exp_items, act_items))
+        # False forbids items. True, {} and absent items impose no constraints.
+        exp_items = expected.get("items")
+        act_items = actual.get("items", unconstrained)
+        if exp_items is False and act_items is not False:
+            report.add(CompatIssue(
+                consumer=consumer, provider=provider,
+                path=path, method=method, severity="error",
+                detail=f"Unexpected array items at {location}[]",
+            ))
+        elif isinstance(exp_items, dict) and exp_items and act_items is not False:
+            pending.append((exp_items, act_items, location + "[]", ancestors))
 
     if missing:
+        fields = ", ".join(repr(name) for name in sorted(missing))
         report.add(CompatIssue(
             consumer=consumer, provider=provider,
             path=path, method=method, severity="error",
-            detail=f"Missing required properties: {missing}",
+            detail=f"Missing required properties: {{{fields}}}",
         ))
 
 
