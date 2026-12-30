@@ -3,7 +3,7 @@
 import asyncio
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, call, patch
 
 import pytest
 
@@ -191,43 +191,79 @@ def test_deploy_waits_for_neighbor_update(
         client.create_service.side_effect = [operation(API_URL), RuntimeError("Already Exists")]
         client.update_service.side_effect = [operation(WORKER_URL), neighbor]
 
+    def deploy():
+        return GCPProvider().deploy(circuit, target)
+
+    assert_neighbor_completion(deploy, neighbor, blocked, turns)
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_neighbor_completion_detects_delayed_return(detached):
+    neighbor = operation()
+
+    async def deploy():
+        if detached:
+            asyncio.create_task(neighbor.result())
+        else:
+            await neighbor.result()
+        await asyncio.sleep(0.2)
+        return SimpleNamespace(live_nodes=["api", "job-worker"])
+
+    if detached:
+        with pytest.raises(AssertionError, match="deploy returned while"):
+            assert_neighbor_completion(deploy, neighbor, True, 0)
+    else:
+        assert_neighbor_completion(deploy, neighbor, True, 0)
+
+
+def assert_neighbor_completion(run_deploy, neighbor, blocked, turns):
     async def check_completion():
-        started = asyncio.Event()
+        started = asyncio.get_running_loop().create_future()
         release = asyncio.Event()
         finished = asyncio.Event()
         if not blocked:
             release.set()
 
         async def result():
-            started.set()
+            started.set_result(None)
             await release.wait()
             finished.set()
 
         async def deploy_and_record_completion():
-            state = await GCPProvider().deploy(circuit, target)
+            state = await run_deploy()
             return state, finished.is_set()
 
         neighbor.result.side_effect = result
         deploy = asyncio.create_task(deploy_and_record_completion())
-        await asyncio.wait_for(started.wait(), timeout=1)
+        await asyncio.wait({started, deploy}, return_when=asyncio.FIRST_COMPLETED)
+        if deploy.done():
+            deploy.result()  # Surface provider errors before checking completion order.
+        assert started.done(), "deploy returned without starting the neighbor update"
         if blocked:
-            assert not deploy.done()
+            message = "deploy returned while the neighbor update was blocked"
+            assert not deploy.done(), message
             for _ in range(turns):
                 checkpoint = asyncio.Event()
                 asyncio.get_running_loop().call_soon(checkpoint.set)
                 await checkpoint.wait()
-                assert not deploy.done()
-            # Watch for an early return even if deploy yields to a short timer.
-            # Unlike wait_for, wait leaves the pending deployment running.
-            done, _ = await asyncio.wait({deploy}, timeout=0.1)
-            assert not done, "deploy returned while the neighbor update was blocked"
+                assert not deploy.done(), message
+            await sleep(0)
+            done = deploy.done()
+            assert not done, message
             release.set()
-        state, finished_at_return = await asyncio.wait_for(deploy, timeout=1)
+        state, finished_at_return = await deploy
         assert finished_at_return
         neighbor.result.assert_awaited_once_with()
         assert state.live_nodes == ["api", "job-worker"]
 
-    asyncio.run(check_completion())
+    # Keep the scheduling point but let any delay elapse before releasing the update.
+    sleep = asyncio.sleep
+
+    async def yield_once(delay, result=None):
+        return await sleep(0, result)
+
+    with patch.object(asyncio, "sleep", yield_once):
+        asyncio.run(check_completion())
 
 
 def test_failed_worker_is_faulted_and_unroutable(client, circuit, target):
