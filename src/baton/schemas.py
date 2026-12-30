@@ -257,6 +257,16 @@ class CircuitSpec(BaseModel):
                 raise ValueError(f"Edge target '{e.target}' not in nodes")
         return self
 
+    @model_validator(mode="after")
+    def unique_edges(self) -> CircuitSpec:
+        seen: set[tuple[str, str]] = set()
+        for edge in self.edges:
+            pair = (edge.source, edge.target)
+            if pair in seen:
+                raise ValueError(f"Edge {edge.source} -> {edge.target} already exists")
+            seen.add(pair)
+        return self
+
     def node_by_name(self, name: str) -> NodeSpec | None:
         for n in self.nodes:
             if n.name == name:

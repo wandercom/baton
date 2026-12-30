@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from baton.schemas import CircuitSpec, CircuitState
 
@@ -44,8 +45,15 @@ def save_circuit_spec(circuit: CircuitSpec, project_dir: str | Path) -> None:
     """Save the running CircuitSpec to .baton/circuit.json for dry-run comparison."""
     d = ensure_baton_dir(project_dir)
     path = d / CIRCUIT_FILE
-    with open(path, "w") as f:
-        json.dump(circuit.model_dump(), f, indent=2)
+    # Keep the previous snapshot readable until the new file is closed.
+    f = NamedTemporaryFile(mode="w", dir=d, delete=False)
+    temp_path = Path(f.name)
+    try:
+        with f:
+            json.dump(circuit.model_dump(), f, indent=2)
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 def load_circuit_spec(project_dir: str | Path) -> CircuitSpec | None:
