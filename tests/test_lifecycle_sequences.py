@@ -111,12 +111,14 @@ async def checked_action(seed, prefix, timeout):
         raise
 
 
-async def replay(circuit, actions, seed, timeout=5):
+async def replay(circuit, actions, seed, timeouts=None):
     manager, listeners, control_type = circuit
+    timeouts = timeouts or {}
     owners = {}
     snapshot = None
 
     for index, action in enumerate(actions):
+        timeout = timeouts.get(action, 5)
         async with checked_action(seed, actions[:index + 1], timeout):
             denied_code = None
             if action == "down":
@@ -268,11 +270,24 @@ async def test_second_control_failure(circuit):
     assert load_state(manager.project_dir) is None
 
 
-async def test_hung_action_reports_prefix(circuit):
+@pytest.mark.parametrize("startup_delay", [0, 0.15])
+async def test_hung_action_reports_prefix(circuit, startup_delay):
     manager, _, _ = circuit
-    with patch.object(manager, "down", asyncio.Event().wait):
+    start = manager.up
+
+    async def delayed_start():
+        if startup_delay:
+            await asyncio.sleep(startup_delay)
+        return await start()
+
+    with (
+        patch.object(manager, "up", delayed_start),
+        patch.object(manager, "down", asyncio.Event().wait),
+    ):
         with pytest.raises(TimeoutError) as caught:
-            await replay(circuit, ("up", "down", "up"), seed=42, timeout=0.1)
+            await replay(
+                circuit, ("up", "down", "up"), seed=42, timeouts={"up": None, "down": 0.1}
+            )
     assert "seed=42, actions=('up', 'down')" in caught.value.__notes__
 
 
