@@ -207,6 +207,8 @@ class LifecycleManager:
 
         if self._state:
             self._state.adapters.clear()
+            self._state.live_nodes.clear()
+            self._state.collapse_level = self._compute_collapse_level()
             self._state.updated_at = _now_iso()
             save_state(self._state, self.project_dir)
 
@@ -342,9 +344,14 @@ class LifecycleManager:
         if adapter.routing and adapter.routing.locked:
             raise RuntimeError(f"Cannot swap in '{node_name}': routing config is locked")
 
-        old_pid = self._process_mgr.get_pid(node_name)
-
         node = adapter.node
+        if node.role == NodeRole.EGRESS:
+            raise ValueError(
+                f"Cannot swap a live service into egress node '{node_name}'. "
+                "Egress nodes represent external services and should use mock configuration."
+            )
+
+        old_pid = self._process_mgr.get_pid(node_name)
         service_port = service_port_for(node.port)
 
         env = dict(env or {})

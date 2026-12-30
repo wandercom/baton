@@ -17,13 +17,7 @@ from baton.state import load_state
 
 
 @pytest.fixture
-async def board(tmp_path, monkeypatch, capsys):
-    circuit = CircuitSpec(
-        name="diamond",
-        nodes=[NodeSpec(name=name, port=17000 + i) for i, name in enumerate("abcd")],
-        edges=[EdgeSpec(source=s, target=t) for s, t in ("ab", "ac", "bd", "cd")],
-    )
-    save_circuit(circuit, tmp_path)
+def simulated_runtime(monkeypatch):
     pids = count(10000)
 
     async def spawn(command, **kwargs):
@@ -38,6 +32,15 @@ async def board(tmp_path, monkeypatch, capsys):
     # Avoid real startup delays without changing the event loop's sleep.
     monkeypatch.setattr("baton.lifecycle.asyncio", Mock(wraps=asyncio, sleep=AsyncMock()))
 
+
+@pytest.fixture
+async def board(tmp_path, simulated_runtime, capsys):
+    circuit = CircuitSpec(
+        name="diamond",
+        nodes=[NodeSpec(name=name, port=17000 + i) for i, name in enumerate("abcd")],
+        edges=[EdgeSpec(source=s, target=t) for s, t in ("ab", "ac", "bd", "cd")],
+    )
+    save_circuit(circuit, tmp_path)
     manager = LifecycleManager(tmp_path)
     await manager.up(mock=True)
     original = manager.adapters
@@ -84,6 +87,57 @@ async def board(tmp_path, monkeypatch, capsys):
     try:
         check({})
         yield manager, check
+    finally:
+        await manager.down()
+
+
+@pytest.mark.parametrize("swap", [False, True])
+async def test_down_clears_live_status(tmp_path, simulated_runtime, capsys, swap):
+    circuit = CircuitSpec(name="single", nodes=[NodeSpec(name="b", port=17001)])
+    save_circuit(circuit, tmp_path)
+    manager = LifecycleManager(tmp_path)
+    await manager.up(mock=True)
+    if swap:
+        await manager.swap("b", "v2")
+        assert manager.state.live_nodes == ["b"]
+        assert manager.state.collapse_level == CollapseLevel.FULL_LIVE
+    await manager.down()
+
+    capsys.readouterr()
+    assert main(["status", "--dir", str(tmp_path)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    stored = load_state(tmp_path)
+    assert stored is not None
+    assert stored == manager.state
+    assert stored.adapters == {}
+    assert manager._process_mgr.get_pid("b") is None
+    assert stored.live_nodes == []
+    assert stored.collapse_level == CollapseLevel.FULL_MOCK
+    assert "State:   full_mock" in lines
+    assert not any(line.startswith("Live:") for line in lines)
+
+
+async def test_swap_keeps_egress_mocked(tmp_path, simulated_runtime):
+    circuit = CircuitSpec(
+        name="payments",
+        nodes=[
+            NodeSpec(name="api", port=17000),
+            NodeSpec(name="stripe", port=17001, role="egress"),
+        ],
+    )
+    save_circuit(circuit, tmp_path)
+    manager = LifecycleManager(tmp_path)
+    await manager.up(mock=True)
+    try:
+        await manager.slot("api", "v1")
+        before = load_state(tmp_path)
+        assert before is not None
+        assert before.live_nodes == ["api"]
+        assert before.collapse_level == CollapseLevel.PARTIAL
+        with pytest.raises(ValueError, match="Cannot swap.*egress"):
+            await manager.swap("stripe", "v2")
+        assert load_state(tmp_path) == manager.state == before
+        assert manager._process_mgr.get_pid("stripe") is None
     finally:
         await manager.down()
 
