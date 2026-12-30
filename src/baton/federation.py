@@ -321,13 +321,17 @@ class FederationManager:
                 f"Content-Length: {len(body)}\r\n"
                 f"Connection: close\r\n\r\n"
             ).encode() + body
-            writer.write(request)
-            await writer.drain()
+            try:
+                writer.write(request)
+                await writer.drain()
+                status_line = await asyncio.wait_for(
+                    reader.readuntil(b"\r\n"), timeout=self._config.heartbeat_timeout_s,
+                )
+            finally:
+                writer.close()
 
-            response = await asyncio.wait_for(reader.read(4096), timeout=self._config.heartbeat_timeout_s)
-            writer.close()
-
-            return b"200" in response.split(b"\r\n", 1)[0]
+            parts = status_line.split()
+            return len(parts) >= 2 and parts[1] == b"200"
         except Exception as e:
             logger.debug(f"Heartbeat to {peer.name} failed: {e}")
             return False
