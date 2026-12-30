@@ -175,7 +175,9 @@ def _parse_circuit(raw: dict) -> CircuitSpec:
         clean = {k: v for k, v in n.items() if k in _NODE_SPEC_KEYS}
         nodes.append(NodeSpec(**clean))
     edges = []
-    for e in raw.get("edges", []):
+    for index, e in enumerate(raw.get("edges", []), start=1):
+        if not isinstance(e, dict):
+            raise ValueError(f"Invalid edge {index}: expected a mapping with source and target")
         clean = {k: v for k, v in e.items() if k in _EDGE_SPEC_KEYS}
         edges.append(EdgeSpec(**clean))
     return CircuitSpec(
