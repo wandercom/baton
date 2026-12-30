@@ -185,7 +185,13 @@ class Adapter:
         if self._routing and self._routing.locked:
             raise RuntimeError("Cannot set backend: routing config is locked")
         self._backend = target
+        self.resume()
+
+    def resume(self) -> None:
+        """Accept new connections again after a drain."""
         self._draining = False
+        # Wake any drain interrupted by teardown before resetting for reuse.
+        self._drain_event.set()
         self._drain_event.clear()
 
     def set_routing(self, config: RoutingConfig) -> None:
@@ -276,9 +282,12 @@ class Adapter:
             f"{self._node.host}:{self._node.port} ({self._node.proxy_mode})"
         )
 
+    def begin_drain(self) -> None:
+        self._draining = True
+
     async def drain(self, timeout: float = 30.0) -> None:
         """Stop accepting new connections, wait for active ones to finish."""
-        self._draining = True
+        self.begin_drain()
         if self._active_connections > 0:
             try:
                 await asyncio.wait_for(self._drain_event.wait(), timeout=timeout)
@@ -294,6 +303,7 @@ class Adapter:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+        self._draining = False
 
     async def health_check(self) -> HealthCheck:
         """Check backend reachability via the registered protocol handler."""
