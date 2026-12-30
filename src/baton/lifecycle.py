@@ -177,7 +177,11 @@ class LifecycleManager:
                     "adapters": {**state.adapters, **self._state.adapters},
                     "updated_at": _now_iso(),
                 })
+                state.collapse_level = self._collapse_level_for(state, circuit)
                 log_collector = self._log_collector
+                if self._taint_scanner is not None:
+                    for adapter in adapters.values():
+                        adapter.set_taint_scanner(self._taint_scanner)
 
             save_state(state, self.project_dir)
             rollback.pop_all()
@@ -981,8 +985,12 @@ class LifecycleManager:
     def _compute_collapse_level(self) -> CollapseLevel:
         if not self._state or not self._circuit:
             return CollapseLevel.FULL_MOCK
-        total = len(self._circuit.nodes)
-        live = len(self._state.live_nodes)
+        return self._collapse_level_for(self._state, self._circuit)
+
+    @staticmethod
+    def _collapse_level_for(state: CircuitState, circuit: CircuitSpec) -> CollapseLevel:
+        total = len(circuit.nodes)
+        live = len(state.live_nodes)
         if live == 0:
             return CollapseLevel.FULL_MOCK
         elif live == total:

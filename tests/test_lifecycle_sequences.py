@@ -7,11 +7,12 @@ import signal
 from argparse import Namespace
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from baton import lifecycle
+from baton.adapter import BackendTarget
 from baton.cli import _cmd_down
 from baton.config import save_circuit
 from baton.schemas import (
@@ -44,24 +45,10 @@ def circuit(tmp_path, monkeypatch):
             if listeners.get(self.port) is self:
                 del listeners[self.port]
 
-    class Adapter(Listener):
+    class Adapter(Listener, lifecycle.Adapter):
         def __init__(self, node, ssl_context=None):
-            self.node = node
+            super().__init__(node, ssl_context=ssl_context)
             self.port = node.port
-
-        routing = None
-
-        def set_backend(self, backend):
-            self.backend = backend
-
-        def set_taint_scanner(self, scanner):
-            self.scanner = scanner
-
-        def set_span_exporter(self, exporter):
-            self.exporter = exporter
-
-        async def drain(self, timeout):
-            pass
 
     class Control(Listener):
         fault = None
@@ -192,6 +179,21 @@ async def test_shutdown_owner(circuit, error):
         assert manager.state == snapshot
 
 
+async def send_api_request(adapter):
+    client = asyncio.StreamReader()
+    client.feed_data(b"GET / HTTP/1.1\r\nHost: api\r\nX-Test: abcd1234\r\n\r\n")
+    client.feed_eof()
+    backend = asyncio.StreamReader()
+    response = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+    backend.feed_data(response)
+    backend.feed_eof()
+    writer = Mock(spec=asyncio.StreamWriter)
+    adapter.set_backend(BackendTarget(port=18001))
+    with patch("asyncio.open_connection", return_value=(backend, Mock(spec=asyncio.StreamWriter))):
+        await adapter._handle_http_connection(client, writer)
+    writer.write.assert_called_once_with(response)
+
+
 @pytest.mark.parametrize("apply_worker, slot_worker, taint", [
     (False, False, False),
     (True, False, False),
@@ -219,8 +221,14 @@ async def test_apply_during_startup(circuit, apply_worker, slot_worker, taint):
                     await manager.apply(config)
                 expected["worker"] = 17002
                 if slot_worker:
-                    with patch.object(
-                        manager._process_mgr, "start", return_value=SimpleNamespace(pid=4521)
+                    with (
+                        patch.object(
+                            manager._process_mgr, "start", return_value=SimpleNamespace(pid=4521)
+                        ),
+                        patch(
+                            "baton.taint.CanaryGenerator._make_fingerprint",
+                            side_effect=["abcd1234", "abcd1235", "abcd1236", "abcd1237", "abcd1238"],
+                        ),
                     ):
                         await manager.slot("worker", "dummy")
             control.resume.set()
@@ -231,9 +239,21 @@ async def test_apply_during_startup(circuit, apply_worker, slot_worker, taint):
             fingerprint = registry.all_canaries()[0].fingerprint
             manager._log_collector.handler("api", "stdout", fingerprint)
             assert len(registry.violations) == 1
+        if slot_worker:
+            api = listeners[17001]
+            await send_api_request(api)
+            violations = api.drain_taint_violations()
+            if taint:
+                assert [
+                    (v.seed_node, v.observed_node, v.observed_in, v.fingerprint)
+                    for v in violations
+                ] == [("worker", "api", "request", "abcd1234")]
+                assert len(registry.violations) == 2
+            else:
+                assert violations == []
         assert manager.state == saved == state
         assert state.live_nodes == (["worker"] if slot_worker else [])
-        expected_level = CollapseLevel.FULL_LIVE if slot_worker else CollapseLevel.FULL_MOCK
+        expected_level = CollapseLevel.PARTIAL if slot_worker else CollapseLevel.FULL_MOCK
         assert state.collapse_level == expected_level
         if slot_worker:
             worker = state.adapters["worker"]
@@ -270,14 +290,16 @@ async def test_second_control_failure(circuit):
     assert load_state(manager.project_dir) is None
 
 
-@pytest.mark.parametrize("startup_delay", [0, 0.15])
+@pytest.mark.parametrize("startup_delay", [False, True])
 async def test_hung_action_reports_prefix(circuit, startup_delay):
     manager, _, _ = circuit
     start = manager.up
 
     async def delayed_start():
         if startup_delay:
-            await asyncio.sleep(startup_delay)
+            ready = asyncio.Event()
+            asyncio.get_running_loop().call_soon(ready.set)
+            await ready.wait()
         return await start()
 
     with (
@@ -286,7 +308,7 @@ async def test_hung_action_reports_prefix(circuit, startup_delay):
     ):
         with pytest.raises(TimeoutError) as caught:
             await replay(
-                circuit, ("up", "down", "up"), seed=42, timeouts={"up": None, "down": 0.1}
+                circuit, ("up", "down", "up"), seed=42, timeouts={"up": None, "down": 0}
             )
     assert "seed=42, actions=('up', 'down')" in caught.value.__notes__
 
