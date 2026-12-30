@@ -135,6 +135,15 @@ def test_metrics_last(history: History, capsys, limit: int):
     history.check_disk()
 
 
+@pytest.mark.parametrize("limit", [1, 0])
+def test_metrics_empty_prometheus(project_dir: Path, monkeypatch, capsys, limit: int):
+    monkeypatch.chdir(project_dir)
+    assert main(["metrics", "--last", str(limit), "--prometheus"]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err == "No metrics data found. Run 'baton up' with telemetry first.\n"
+
+
 async def test_retry_after_failed_collection(history: History):
     await history.save()
     await history.retry()

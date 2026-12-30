@@ -1474,7 +1474,9 @@ def _cmd_metrics(args: argparse.Namespace) -> int:
         args.dir, node=node, last_n=args.last
     )
     if not records:
-        if args.last == 0:
+        if args.last == 0 and TelemetryCollector.load_history(
+            args.dir, node=node, last_n=None if node else 1
+        ):
             if not getattr(args, "prometheus", False):
                 print(json_mod.dumps(records))
             return 0
