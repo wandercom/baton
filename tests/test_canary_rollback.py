@@ -15,8 +15,15 @@ from baton.adapter_control import AdapterControlServer
 from baton.canary import CanaryController
 from baton.dora import EVENTS_FILE, EventType
 from baton.lifecycle import LifecycleManager
-from baton.routing import canary
-from baton.schemas import AdapterState, CircuitState, NodeSpec, RoutingConfig
+from baton.routing import header_route
+from baton.schemas import (
+    AdapterState,
+    CircuitState,
+    NodeSpec,
+    RoutingConfig,
+    RoutingStrategy,
+    RoutingTarget,
+)
 from baton.state import load_state, read_jsonl
 
 ODDS = {
@@ -45,7 +52,13 @@ SAMPLES = {
     "stable": [900.0] * 30,
 }
 NODE = NodeSpec(name="n", port=19500)
-INITIAL = canary("127.0.0.1", 39500, 39501)
+INITIAL = RoutingConfig(
+    strategy=RoutingStrategy.CANARY,
+    targets=[
+        RoutingTarget(name="stable", host="stable.test", port=39500, weight=90),
+        RoutingTarget(name="canary", host="canary.test", port=39501, weight=10),
+    ],
+)
 BASE, TRIAL = INITIAL.targets
 
 
@@ -208,6 +221,44 @@ def test_seed_3_rollback_after_stable_rename(rollout):
     rollout.step("spike")
     rollout.step("tick")
     assert rollout.controller.outcome == "rolled_back"
+
+
+@pytest.mark.parametrize("change", ["header", "stable_host", "canary_port", "locked"])
+def test_blocked_rollback_preserves_live_and_saved_route(rollout, change):
+    rollout.step("rename")
+    if change == "header":
+        route = header_route(
+            [("base", BASE.host, BASE.port), ("canary", TRIAL.host, TRIAL.port)],
+            "X-Variant", [("trial", "canary")], "base",
+        )
+        rollout.manager.set_routing(NODE.name, route)
+    elif change == "locked":
+        rollout.manager.lock_routing(NODE.name)
+    else:
+        current = rollout.adapter.routing.model_dump()
+        if change == "stable_host":
+            current["targets"][0]["host"] = "replacement.test"
+        else:
+            current["targets"][1]["port"] = 39502
+        rollout.manager.set_routing(NODE.name, RoutingConfig.model_validate(current))
+
+    before = rollout.adapter.routing.model_dump()
+    rollout.inject("spike")
+    loop = rollout.controller.run()
+    try:
+        assert _advance(loop) and rollout.controller.is_running
+        assert not _advance(loop)
+    finally:
+        loop.close()
+
+    assert not rollout.controller.is_running
+    assert rollout.controller.outcome == ""
+    assert rollout.adapter.routing.model_dump() == before
+    saved = load_state(rollout.root)
+    assert saved is not None
+    assert saved.adapters[NODE.name].routing_config == before
+    events = read_jsonl(rollout.root, EVENTS_FILE)
+    assert [event["type"] for event in events] == [EventType.FAILURE_DETECTED]
 
 
 def test_waits_for_twentieth_canary_request(rollout):
