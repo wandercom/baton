@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import random
 from itertools import permutations
 from pathlib import Path
@@ -61,6 +63,29 @@ class TestCircuitPersistence:
         project = Path(*(["a" * 228] * 4))
         assert save_circuit_spec(chain, project) is None
         assert load_circuit_spec(project) == chain
+
+    @pytest.mark.parametrize("width", [248, 250])
+    def test_replace_at_path_limit(self, chain, tmp_path: Path, monkeypatch, width):
+        monkeypatch.chdir(tmp_path)
+        project = Path(*(["a" * width] * 4))
+        path = project / BATON_DIR / CIRCUIT_FILE
+        path.parent.mkdir(parents=True)
+        path.write_text(chain.model_dump_json())
+        assert load_circuit_spec(project) == chain
+
+        # Exercise the 1024-byte limit even on systems with a larger PATH_MAX.
+        original_open = os.open
+
+        def limited_open(filename, *args, **kwargs):
+            if len(os.fsencode(filename)) >= 1024:
+                raise OSError(errno.ENAMETOOLONG, "File name too long", filename)
+            return original_open(filename, *args, **kwargs)
+
+        updated = add_edge(chain, "end", "start")
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", limited_open)
+            assert save_circuit_spec(updated, project) is None
+        assert load_circuit_spec(project) == updated
 
     @pytest.mark.parametrize("save_dir", [Path("project"), Path("alias/..")])
     def test_save_through_project_path(self, chain, tmp_path: Path, monkeypatch, save_dir):
