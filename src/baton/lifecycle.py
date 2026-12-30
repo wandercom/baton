@@ -412,6 +412,22 @@ class LifecycleManager:
             detail=f"hot-swap command={command} pid={info.pid}",
         )
 
+    def configure_collapse(self, live: set[str], backends: dict[str, BackendTarget]) -> None:
+        """Wire existing local services and mocks, then publish the running selection."""
+        if not self._state:
+            raise RuntimeError("Circuit is not running")
+
+        for name, adapter in self._adapters.items():
+            adapter.set_backend(backends[name])
+            state = self._state.adapters[name]
+            state.status = NodeStatus.ACTIVE
+            state.service.is_mock = name not in live
+
+        self._state.live_nodes = sorted(live)
+        self._state.collapse_level = self._compute_collapse_level()
+        self._state.updated_at = _now_iso()
+        save_state(self._state, self.project_dir)
+
     async def slot_mock(self, node_name: str) -> None:
         """Replace a live service with nothing (adapter returns 503)."""
         adapter = self._adapters.get(node_name)

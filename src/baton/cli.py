@@ -1032,7 +1032,7 @@ async def _cmd_swap(args: argparse.Namespace) -> int:
 
 
 async def _cmd_collapse(args: argparse.Namespace) -> int:
-    from baton.collapse import build_mock_server, compute_mock_backends
+    from baton.collapse import build_mock_server, compute_collapse_backends
     from baton.lifecycle import LifecycleManager
 
     live = set(args.live.split(",")) if args.live else set()
@@ -1057,34 +1057,22 @@ async def _cmd_collapse(args: argparse.Namespace) -> int:
         await mgr.down()
         return 1
 
-    # Build mock server for non-live nodes
-    mock_server = build_mock_server(circuit, live_nodes=live, project_dir=args.dir)
-    backends = compute_mock_backends(circuit, live_nodes=live)
-
-    await mock_server.start(host=args.mock_host)
-    for node_name, target in backends.items():
-        adapter = mgr.adapters.get(node_name)
-        if adapter:
-            adapter.set_backend(target)
-            if state.adapters.get(node_name):
-                state.adapters[node_name].status = NodeStatus.ACTIVE
-
-    # Update collapse level
-    if live:
-        state.collapse_level = "partial"
-    else:
-        state.collapse_level = "full_mock"
-    state.live_nodes = list(live)
-
-    mocked = node_names - live
-    print(f"Circuit '{state.circuit_name}' collapsed ({len(live)} live, {len(mocked)} mocked)")
-    for name in sorted(live):
-        print(f"  {name}: live")
-    for name in sorted(mocked):
-        print(f"  {name}: mocked")
-
-    print("\nPress Ctrl+C to stop")
+    mock_server = None
     try:
+        mock_server = build_mock_server(circuit, live_nodes=live, project_dir=args.dir)
+        backends = compute_collapse_backends(circuit, live_nodes=live)
+
+        await mock_server.start(host=args.mock_host)
+        mgr.configure_collapse(live, backends)
+
+        mocked = node_names - live
+        print(f"Circuit '{state.circuit_name}' collapsed ({len(live)} live, {len(mocked)} mocked)")
+        for name in sorted(live):
+            print(f"  {name}: live")
+        for name in sorted(mocked):
+            print(f"  {name}: mocked")
+
+        print("\nPress Ctrl+C to stop")
         stop_event = asyncio.Event()
         loop = asyncio.get_event_loop()
         loop.add_signal_handler(signal.SIGINT, stop_event.set)
@@ -1093,7 +1081,8 @@ async def _cmd_collapse(args: argparse.Namespace) -> int:
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
-        await mock_server.stop()
+        if mock_server is not None:
+            await mock_server.stop()
         await mgr.down()
         print("Circuit is down")
 
