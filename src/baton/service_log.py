@@ -169,9 +169,10 @@ class ServiceLogCollector:
             if last_n is not None:
                 history = history[-last_n:]
             for line in history:
-                if not line.strip():
+                text = line.decode("utf-8")
+                if not text.strip():
                     continue
-                record = json.loads(line)
+                record = json.loads(text)
                 if _matches_filters(record, node=node, severity=severity):
                     yield record
 
@@ -183,8 +184,9 @@ class ServiceLogCollector:
                     time.sleep(poll_interval)
                     continue
 
-                if not line.strip():
+                text = line.decode("utf-8")
+                if not text.strip():
                     continue
-                record = json.loads(line)
+                record = json.loads(text)
                 if _matches_filters(record, node=node, severity=severity):
                     yield record

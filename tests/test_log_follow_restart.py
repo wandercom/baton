@@ -54,6 +54,37 @@ def test_logs_follow_zero_history(tmp_path, monkeypatch, capsys):
     assert "saved" not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("blank", [b" \t\n", b"\xc2\xa0\n"])
+@pytest.mark.parametrize("limit", [0, 2])
+def test_logs_follow_skips_blank_lines(tmp_path, monkeypatch, baton_dir, capsys, blank, limit):
+    path = baton_dir / service_log_module.LOGS_FILE
+    path.touch()
+
+    def append():
+        with path.open("ab") as stream:
+            stream.write(blank)
+        ServiceLogCollector(tmp_path).handler("a", "stderr", "after")
+
+    if limit:
+        append()
+
+    def poll(_interval):
+        if path.stat().st_size:
+            raise KeyboardInterrupt
+        append()
+
+    monkeypatch.setattr(service_log_module.time, "sleep", poll)
+    rc = main([
+        "logs", "-f", "--dir", str(tmp_path),
+        "--node", "a", "--level", "error", "--last", str(limit),
+    ])
+
+    assert rc == 130
+    captured = capsys.readouterr()
+    assert captured.out.count("after") == 1
+    assert captured.err == ""
+
+
 @pytest.mark.parametrize("partial", [False, True])
 def test_zero_history_keeps_writes_during_startup(tmp_path, monkeypatch, baton_dir, partial):
     path = baton_dir / service_log_module.LOGS_FILE
