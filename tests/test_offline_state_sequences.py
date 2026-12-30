@@ -63,6 +63,42 @@ def test_save_through_parent_directory(tmp_path: Path, use_alias: bool):
     assert not (tmp_path / BATON_DIR).exists()
 
 
+@pytest.mark.parametrize("cwd_bytes", [500, 1005])
+def test_relative_save_in_deep_directory(tmp_path: Path, monkeypatch, cwd_bytes: int):
+    root = tmp_path.resolve()
+    while cwd_bytes - len(bytes(root)) > 201:
+        root /= "d" * 100
+    root /= "d" * (cwd_bytes - len(bytes(root)) - 1)
+    root.mkdir(parents=True)
+    monkeypatch.chdir(root)
+    assert len(bytes(Path.cwd())) == cwd_bytes
+
+    # Seed directly so the first save cannot mask a replacement failure.
+    original = CircuitState(circuit_name="test", owner_pid=1)
+    Path(BATON_DIR).mkdir()
+    (Path(BATON_DIR) / STATE_FILE).write_text(original.model_dump_json())
+    assert load_state(".") == original
+
+    replacement = CircuitState(circuit_name="test", owner_pid=2)
+    assert save_state(replacement, ".") is None
+    assert load_state(".") == replacement
+
+
+def test_save_through_state_symlink(tmp_path: Path):
+    real = tmp_path / "real"
+    alias = tmp_path / "alias"
+    save_state(CircuitState(circuit_name="test", owner_pid=1), real)
+    link = alias / BATON_DIR / STATE_FILE
+    link.parent.mkdir(parents=True)
+    link.symlink_to("../../real/.baton/state.json")
+
+    replacement = CircuitState(circuit_name="test", owner_pid=2)
+    assert save_state(replacement, alias) is None
+    assert link.is_symlink()
+    assert load_state(alias) == replacement
+    assert load_state(real) == replacement
+
+
 def test_interrupted_replacement(project_dir: Path, sample_circuit, capsys):
     save_circuit(sample_circuit, project_dir)
     committed = _initial_state()
