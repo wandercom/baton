@@ -388,16 +388,21 @@ class LifecycleManager:
         # Drain old connections
         await adapter.drain(timeout=10.0)
 
-        # Swap backend
+        # Teardown or another swap may have removed the replacement during startup.
+        processes = self._process_mgr._processes
+        if self._adapters.get(node_name) is not adapter or processes.get(temp_name) is not info:
+            return
+
         adapter.set_backend(BackendTarget(host="127.0.0.1", port=service_port))
 
         # Stop old process
         if old_pid is not None:
             await self._process_mgr.stop(node_name)
+            if self._adapters.get(node_name) is not adapter or processes.get(temp_name) is not info:
+                return
 
         # Move temp process to the real name
-        if temp_name in self._process_mgr._processes:
-            self._process_mgr._processes[node_name] = self._process_mgr._processes.pop(temp_name)
+        processes[node_name] = processes.pop(temp_name)
 
         if self._state:
             self._state.adapters[node_name] = AdapterState(

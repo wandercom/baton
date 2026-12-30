@@ -117,6 +117,57 @@ async def test_down_clears_live_status(tmp_path, simulated_runtime, capsys, swap
     assert not any(line.startswith("Live:") for line in lines)
 
 
+@pytest.mark.parametrize("teardown", [False, True])
+async def test_swap_during_shutdown(tmp_path, simulated_runtime, capsys, monkeypatch, teardown):
+    circuit = CircuitSpec(name="single", nodes=[NodeSpec(name="b", port=17001)])
+    save_circuit(circuit, tmp_path)
+    manager = LifecycleManager(tmp_path)
+    await manager.up(mock=True)
+    started = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def pause_startup(delay):
+        started.set()
+        await resume.wait()
+
+    monkeypatch.setattr("baton.lifecycle.asyncio.sleep", pause_startup)
+    pending = asyncio.create_task(manager.swap("b", "v2"))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        pid = manager._process_mgr.get_pid("b__swap")
+        assert pid is not None
+        if teardown:
+            await manager.down()
+        resume.set()
+        await pending
+
+        stored = load_state(tmp_path)
+        assert stored is not None
+        assert stored == manager.state
+        assert manager._process_mgr.get_pid("b__swap") is None
+        capsys.readouterr()
+        assert main(["status", "--dir", str(tmp_path)]) == 0
+        lines = capsys.readouterr().out.splitlines()
+        if teardown:
+            assert manager.adapters == {}
+            assert manager._process_mgr.get_pid("b") is None
+            assert stored.live_nodes == []
+            assert stored.adapters == {}
+            assert stored.collapse_level == CollapseLevel.FULL_MOCK
+            assert "State:   full_mock" in lines
+            assert not any(line.startswith("Live:") for line in lines)
+        else:
+            assert manager._process_mgr.get_pid("b") == stored.adapters["b"].service.pid == pid
+            assert stored.live_nodes == ["b"]
+            assert stored.collapse_level == CollapseLevel.FULL_LIVE
+            assert "State:   full_live" in lines
+            assert "Live:    b" in lines
+    finally:
+        resume.set()
+        await asyncio.gather(pending, return_exceptions=True)
+        await manager.down()
+
+
 async def test_swap_keeps_egress_mocked(tmp_path, simulated_runtime):
     circuit = CircuitSpec(
         name="payments",
