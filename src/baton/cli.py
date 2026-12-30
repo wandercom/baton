@@ -1475,6 +1475,10 @@ def _cmd_metrics(args: argparse.Namespace) -> int:
         args.dir, node=node, last_n=args.last
     )
     if not records:
+        if args.last == 0 and TelemetryCollector.load_history(args.dir, node=node):
+            if not getattr(args, "prometheus", False):
+                print(json_mod.dumps(records))
+            return 0
         print("No metrics data found. Run 'baton up' with telemetry first.", file=sys.stderr)
         return 1
 
