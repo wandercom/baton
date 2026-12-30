@@ -62,10 +62,17 @@ def load_circuit(project_dir: str | Path) -> CircuitSpec:
     return _parse_circuit(raw)
 
 
-def save_circuit(circuit: CircuitSpec, project_dir: str | Path) -> None:
-    """Save CircuitSpec to baton.yaml in the given directory."""
+def save_circuit(
+    circuit: CircuitSpec, project_dir: str | Path, *, preserve_services: bool = False,
+) -> None:
+    """Save CircuitSpec to baton.yaml, optionally retaining registered service paths."""
     path = Path(project_dir) / CONFIG_FILENAME
     data = _serialize_circuit(circuit)
+    if preserve_services and path.exists():
+        with open(path) as f:
+            raw = yaml.safe_load(f) or {}
+        if "services" in raw:
+            data["services"] = raw["services"]
     with open(path, "w") as f:
         yaml.dump(data, f, default_flow_style=False, sort_keys=False)
 

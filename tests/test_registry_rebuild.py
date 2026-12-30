@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 from baton.cli import main
 from baton.config import CONFIG_FILENAME, load_circuit
@@ -71,6 +72,30 @@ def test_derive_save_at_port_limit(tmp_path: Path, capsys, fixed_port):
         assert len(circuit.nodes) == 1000
         assert circuit.node_by_name("n998").port == 9999
         assert circuit.node_by_name("n999").port == 8080
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_repeated_derive_save(tmp_path: Path, registered):
+    config = tmp_path / CONFIG_FILENAME
+    config.write_text("name: test\nservices: [a, sub/b]\n" if registered else "name: test\n")
+    consumer = tmp_path / "a"
+    provider = tmp_path / ("sub/b" if registered else "b")
+    consumer.mkdir()
+    provider.mkdir(parents=True)
+    _write_manifest(consumer, {"name": "n0", "dependencies": [{"name": "n1", "optional": True}]})
+    _write_manifest(provider, {"name": "n1", "port": 9001})
+
+    for _ in range(2):
+        assert main(["service", "derive", "--save", "--dir", str(tmp_path)]) == 0
+        circuit = load_circuit(tmp_path)
+        assert [(n.name, n.port) for n in circuit.nodes] == [("n0", 9002), ("n1", 9001)]
+        assert circuit.edges == [EdgeSpec(source="n0", target="n1", label="depends-on")]
+
+    saved = yaml.safe_load(config.read_text())
+    if registered:
+        assert saved["services"] == ["a", "sub/b"]
+    else:
+        assert "services" not in saved
 
 
 def test_duplicate_manifest_name(tmp_path: Path):

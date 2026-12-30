@@ -1810,7 +1810,7 @@ def _cmd_service(args: argparse.Namespace) -> int:
             print(f"  {e.source} -> {e.target}")
 
         if args.save:
-            save_circuit(circuit, args.dir)
+            save_circuit(circuit, args.dir, preserve_services=True)
             print(f"\nSaved to {CONFIG_FILENAME}")
         return 0
 
