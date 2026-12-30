@@ -5,6 +5,7 @@ import os
 import random
 import signal
 from argparse import Namespace
+from contextlib import asynccontextmanager
 from unittest.mock import patch
 
 import pytest
@@ -50,6 +51,10 @@ def circuit(tmp_path, monkeypatch):
             self.port = adapter.node.management_port
 
         async def start(self):
+            if self.port == 27002:
+                assert listeners[17002] is self.adapter
+                assert listeners[27001].adapter is listeners[17001]
+                raise OSError("second control bind failed")
             assert listeners[17001] is self.adapter
             if self.fault == "bind_error":
                 raise OSError("control bind failed")
@@ -63,13 +68,29 @@ def circuit(tmp_path, monkeypatch):
     return lifecycle.LifecycleManager(tmp_path), listeners, Control
 
 
-async def replay(circuit, actions, seed):
+def deny_signal(pid, sig):
+    assert pid == os.getpid()
+    if sig != 0:
+        raise PermissionError
+
+
+@asynccontextmanager
+async def checked_action(seed, prefix, timeout):
+    try:
+        async with asyncio.timeout(timeout):
+            yield
+    except (Exception, asyncio.CancelledError, pytest.fail.Exception) as error:
+        error.add_note(f"seed={seed}, actions={prefix}")
+        raise
+
+
+async def replay(circuit, actions, seed, timeout=5):
     manager, listeners, control_type = circuit
     owners = {}
     snapshot = None
 
     for index, action in enumerate(actions):
-        try:
+        async with checked_action(seed, actions[:index + 1], timeout):
             denied_code = None
             if action == "down":
                 await manager.down()
@@ -79,10 +100,12 @@ async def replay(circuit, actions, seed):
                 with pytest.raises(ValueError, match="missing"):
                     await manager.slot("missing", "unused")
             elif action == "deny":
-                with patch("os.kill", side_effect=PermissionError) as kill:
+                with patch("os.kill", side_effect=deny_signal) as kill:
                     denied_code = await _cmd_down(Namespace(dir=manager.project_dir))
                 kill.assert_any_call(os.getpid(), signal.SIGTERM)
             elif action in ("bind_error", "cancel"):
+                before = manager.state.model_copy(deep=True) if manager.state else None
+                persisted = load_state(manager.project_dir)
                 with patch.object(control_type, "fault", action):
                     if action == "cancel":
                         # Cancel a child task so the replay can inspect cleanup.
@@ -91,6 +114,8 @@ async def replay(circuit, actions, seed):
                     else:
                         with pytest.raises(OSError, match="control bind failed"):
                             await manager.up()
+                assert manager.state == before
+                assert load_state(manager.project_dir) == persisted
             else:
                 assert action in ("up", "race")
                 attempts = 2 if action == "race" else 1
@@ -119,9 +144,47 @@ async def replay(circuit, actions, seed):
             assert set(saved.adapters if saved else ()) == expected
             if snapshot is not None:
                 assert manager.state == saved == snapshot
-        except (Exception, asyncio.CancelledError, pytest.fail.Exception) as error:
-            error.add_note(f"seed={seed}, actions={actions[:index + 1]}")
-            raise
+
+
+@pytest.mark.parametrize("error", [PermissionError(), OSError(5, "I/O error"), ProcessLookupError()])
+async def test_shutdown_owner(circuit, error):
+    manager, _, _ = circuit
+    snapshot = (await manager.up()).model_copy(deep=True)
+    with patch("os.kill", side_effect=error) as kill:
+        code = await _cmd_down(Namespace(dir=manager.project_dir))
+    assert kill.call_count == 1
+    assert kill.call_args.args[0] == snapshot.owner_pid
+    if isinstance(error, ProcessLookupError):
+        assert code == 0
+        assert load_state(manager.project_dir) is None
+    else:
+        assert code != 0
+        assert load_state(manager.project_dir) == snapshot
+        assert manager.state == snapshot
+
+
+async def test_second_control_failure(circuit):
+    manager, listeners, _ = circuit
+    nodes = [
+        NodeSpec(name="api", port=17001, management_port=27001),
+        NodeSpec(name="worker", port=17002, management_port=27002),
+    ]
+    save_circuit(CircuitSpec(name="demo", nodes=nodes), manager.project_dir)
+    async with asyncio.timeout(5):
+        with pytest.raises(OSError, match="second control bind failed"):
+            await manager.up()
+    assert listeners == {}
+    assert manager.adapters == manager._controls == {}
+    assert manager.state is None
+    assert load_state(manager.project_dir) is None
+
+
+async def test_hung_action_reports_prefix(circuit):
+    manager, _, _ = circuit
+    with patch.object(manager, "down", asyncio.Event().wait):
+        with pytest.raises(TimeoutError) as caught:
+            await replay(circuit, ("up", "down", "up"), seed=42, timeout=0.1)
+    assert "seed=42, actions=('up', 'down')" in caught.value.__notes__
 
 
 @pytest.mark.parametrize("actions", [

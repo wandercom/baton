@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -78,6 +79,7 @@ class LifecycleManager:
 
     def __init__(self, project_dir: str | Path):
         self.project_dir = Path(project_dir)
+        self._up_lock = asyncio.Lock()
         self._adapters: dict[str, Adapter] = {}
         self._controls: dict[str, AdapterControlServer] = {}
         self._process_mgr = ProcessManager()
@@ -112,45 +114,65 @@ class LifecycleManager:
                   Mock generation is handled by collapse module.
             adapter_host: Host address for adapter servers to bind on.
         """
-        self._circuit = load_circuit(self.project_dir)
+        if self._up_lock.locked() or self._adapters:
+            raise RuntimeError("Circuit is already starting or running")
+
+        async with self._up_lock:
+            return await self._start_adapters(mock, adapter_host)
+
+    async def _start_adapters(self, mock: bool, adapter_host: str) -> CircuitState:
+        circuit = load_circuit(self.project_dir)
         # Load the full config so control-plane auth (security.control) is applied
         # in this boot path too (dashboard --serve), not just the apply/provider paths.
         _up_config = load_circuit_config(self.project_dir)
         ensure_baton_dir(self.project_dir)
 
         from baton.service_log import ServiceLogCollector
-        self._log_collector = ServiceLogCollector(self.project_dir)
+        log_collector = ServiceLogCollector(self.project_dir)
 
         import os
-        self._state = CircuitState(
-            circuit_name=self._circuit.name,
+        state = CircuitState(
+            circuit_name=circuit.name,
             collapse_level=CollapseLevel.FULL_MOCK if mock else CollapseLevel.FULL_LIVE,
             owner_pid=os.getpid(),
             started_at=_now_iso(),
             updated_at=_now_iso(),
         )
 
-        for node in self._circuit.nodes:
-            if adapter_host != "127.0.0.1":
-                node = node.model_copy(update={"host": adapter_host})
-            adapter = Adapter(node)
-            await adapter.start()
-            self._adapters[node.name] = adapter
+        adapters = {}
+        controls = {}
+        async with AsyncExitStack() as rollback:
+            for node in circuit.nodes:
+                if adapter_host != "127.0.0.1":
+                    node = node.model_copy(update={"host": adapter_host})
+                adapter = Adapter(node)
+                rollback.push_async_callback(adapter.stop)
+                await adapter.start()
+                adapters[node.name] = adapter
 
-            control = AdapterControlServer(adapter, security=_up_config.security)
-            await control.start()
-            self._controls[node.name] = control
+                control = AdapterControlServer(adapter, security=_up_config.security)
+                rollback.push_async_callback(control.stop)
+                await control.start()
+                controls[node.name] = control
 
-            self._state.adapters[node.name] = AdapterState(
-                node_name=node.name,
-                status=NodeStatus.LISTENING,
-            )
+                state.adapters[node.name] = AdapterState(
+                    node_name=node.name,
+                    status=NodeStatus.LISTENING,
+                )
+
+            save_state(state, self.project_dir)
+            rollback.pop_all()
+
+        self._circuit = circuit
+        self._log_collector = log_collector
+        self._state = state
+        self._adapters = adapters
+        self._controls = controls
 
         # Warn if no ingress nodes defined
         if not self._circuit.ingress_nodes:
             logger.warning("No ingress nodes defined. Consider adding --role ingress to entry-point nodes.")
 
-        save_state(self._state, self.project_dir)
         logger.info(f"Circuit '{self._circuit.name}' is up with {len(self._adapters)} nodes")
         return self._state
 

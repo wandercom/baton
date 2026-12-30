@@ -572,18 +572,18 @@ async def _cmd_down(args: argparse.Namespace) -> int:
                 await asyncio.sleep(0.25)
                 try:
                     os.kill(pid, 0)  # check if still alive
-                except OSError:
+                except ProcessLookupError:
                     break  # process exited
             else:
                 # Still alive after 5s -- force kill
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except OSError:
-                    pass
+                os.kill(pid, signal.SIGKILL)
             print(f"Stopped circuit owner process (pid {pid})")
-        except OSError:
+        except ProcessLookupError:
             # Process already gone -- fall through to clear stale state
             pass
+        except OSError as exc:
+            print(f"Cannot stop circuit owner (pid {pid}): {exc}", file=sys.stderr)
+            return 1
 
     clear_state(args.dir)
     print("Circuit state cleared")
