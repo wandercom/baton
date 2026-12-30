@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from baton.cli import main
 from baton.dashboard import DashboardSnapshot, NodeSnapshot
 from baton.schemas import CircuitSpec, CircuitState
 from baton.state import append_jsonl
@@ -92,8 +93,10 @@ class History:
             await asyncio.wait_for(started.wait(), timeout=1)
         finally:
             task.cancel()
-            await task
+            done, _ = await asyncio.wait({task}, timeout=5)
             self.collect.side_effect = None
+            assert task in done, "Collector did not stop after cancellation"
+            task.result()
         assert not self.collector.is_running
         assert self.collect.await_count == self.attempts
         self.check_disk()
@@ -119,6 +122,16 @@ def history(project_dir: Path, sample_circuit: CircuitSpec, offline_collect: Asy
 async def test_save_then_zero(history: History):
     await history.save()
     assert TelemetryCollector.load_history(history.project_dir, last_n=0) == []
+    history.check_disk()
+
+
+@pytest.mark.parametrize("limit", [1, 0])
+def test_metrics_last(history: History, capsys, limit: int):
+    asyncio.run(history.save())
+    assert main(["metrics", "--last", str(limit), "--dir", str(history.project_dir)]) == 0
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert json.loads(output.out) == (history.expected if limit else [])
     history.check_disk()
 
 
