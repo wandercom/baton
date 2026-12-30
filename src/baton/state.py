@@ -25,7 +25,7 @@ def ensure_baton_dir(project_dir: str | Path) -> Path:
 
 def save_state(state: CircuitState, project_dir: str | Path) -> None:
     """Save CircuitState to .baton/state.json."""
-    d = ensure_baton_dir(project_dir)
+    d = ensure_baton_dir(project_dir).resolve()
     path = d / STATE_FILE
     temp = tempfile.NamedTemporaryFile(mode="w", dir=d, delete=False)
     temp_path = Path(temp.name)

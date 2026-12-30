@@ -43,6 +43,26 @@ def _assert_status(project_dir: Path, capsys, status: str):
     assert ["api", "9080", "http", status, "unknown"] in rows
 
 
+@pytest.mark.parametrize("use_alias", [False, True])
+def test_save_through_parent_directory(tmp_path: Path, use_alias: bool):
+    real = tmp_path / "real"
+    child = real / "child"
+    child.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(child, target_is_directory=True)
+    project_dir = str((alias if use_alias else child) / "..")
+
+    state = CircuitState(circuit_name="test", owner_pid=1)
+    save_state(state, real)
+    assert not (tmp_path / BATON_DIR).exists()
+
+    state.owner_pid = 2
+    assert save_state(state, project_dir) is None
+    assert load_state(project_dir) == state
+    assert load_state(real) == state
+    assert not (tmp_path / BATON_DIR).exists()
+
+
 def test_interrupted_replacement(project_dir: Path, sample_circuit, capsys):
     save_circuit(sample_circuit, project_dir)
     committed = _initial_state()
