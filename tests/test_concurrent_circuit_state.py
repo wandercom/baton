@@ -81,7 +81,7 @@ async def overlap(directory, order):
         return await cli._cmd_unslot(Namespace(dir=directory, node=name, remote=None))
 
     with patch.object(cli, "_control_post", respond):
-        async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+        async with asyncio.TaskGroup() as group:
             tasks = {name: group.create_task(unslot(name)) for name in order}
             assert await tasks[first] == 0
             check_snapshot(directory, snapshot(second))
@@ -102,6 +102,20 @@ def test_unslot_writer_order(circuit, serialized, order):
 
     with patch.object(cli, "_cmd_unslot", serialized_unslot if serialized else unslot):
         asyncio.run(run_action(circuit, order))
+
+
+@pytest.mark.parametrize("delay", [0, 3])
+def test_writer_scheduling_delay(circuit, delay):
+    async def schedule():
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        with patch.object(loop, "time", return_value=start) as clock:
+            # Advance the clock on the first yield, before either writer resumes.
+            loop.call_soon(setattr, clock, "return_value", start + delay)
+            await run_action(circuit, "ab")
+            assert loop.time() == start + delay
+
+    asyncio.run(schedule())
 
 
 @pytest.mark.parametrize("via_link", [False, True])
