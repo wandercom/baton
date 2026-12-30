@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
-from baton.schemas import ClusterIdentity, FederationConfig
+from baton.schemas import CircuitState, ClusterIdentity, FederationConfig
 from baton.federation import FederationManager, FederationServer
 from tests.test_federation import _make_local_state
 
@@ -66,10 +66,15 @@ class _Exchange(_Buffer):
         await self.server._handle_request(request, self.response)
 
         reply = self.response.data
-        if self.action in ("split", "interrupted") and data.startswith(b"POST "):
-            boundary = len(b"HTTP/1.1 ")
+        if self.action == "split_both" or (
+            self.action in ("split", "interrupted") and data.startswith(b"POST ")
+        ):
+            if data.startswith(b"GET "):
+                boundary = reply.index(b"\r\n\r\n") + 4
+            else:
+                boundary = len(b"HTTP/1.1 ")
             self.reader.feed_data(reply[:boundary])
-            if self.action == "split":
+            if self.action != "interrupted":
                 loop = asyncio.get_running_loop()
                 loop.call_soon(self.reader.feed_data, reply[boundary:])
                 loop.call_soon(self.reader.feed_eof)
@@ -79,18 +84,18 @@ class _Exchange(_Buffer):
         self.reader.feed_eof()
 
 
-async def _replay(actions):
+async def _replay(actions, *, names=("a", "b"), state_factory=_make_local_state, setup=_SETUP):
     local = ClusterIdentity(name="local", api_endpoint="local:9000")
-    peers = [ClusterIdentity(name=name, api_endpoint=f"{name}:9000") for name in ("a", "b")]
+    peers = [ClusterIdentity(name=name, api_endpoint=f"{name}:9000") for name in names]
     config = FederationConfig(
         enabled=True,
         identity=local,
         peers=peers,
         failover_threshold=2,
     )
-    server = FederationServer(local, _make_local_state)
-    manager = FederationManager(config, server, _make_local_state)
-    servers = {p.name: FederationServer(p, _make_local_state) for p in peers}
+    server = FederationServer(local, state_factory)
+    manager = FederationManager(config, server, state_factory)
+    servers = {p.name: FederationServer(p, state_factory) for p in peers}
     exchanges = []
 
     async def connect(host, port):
@@ -108,7 +113,7 @@ async def _replay(actions):
 
     rounds = []
     with patch.object(asyncio, "open_connection", connect):
-        for action in (*_SETUP, *actions):
+        for action in (*setup, *actions):
             exchanges.clear()
             if action == "inspect":
                 await asyncio.gather(manager._heartbeat_round(), server._handle_status(_Buffer()))
@@ -143,6 +148,20 @@ def test_split_delivers_status_on_next_turn():
         assert b"HTTP/1.1 " + tail == exchange.response.data
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("recovery", ["split", "split_both"])
+def test_recovery_with_fragmented_replies(recovery):
+    actions = ["refuse", "refuse", recovery, recovery]
+    rounds = asyncio.run(_replay(actions, names=("a",), state_factory=CircuitState, setup=()))
+    failover = ("federated_failover", "a", 2)
+    restore = ("federated_restore", "a", None)
+    assert rounds == [
+        ({"a": False}, []),
+        ({"a": False}, [failover]),
+        ({"a": True}, [failover, restore]),
+        ({"a": True}, [failover, restore]),
+    ]
 
 
 def test_split_heartbeat_keeps_peer_reachable():

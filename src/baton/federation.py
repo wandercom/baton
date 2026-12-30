@@ -349,11 +349,20 @@ class FederationManager:
                 f"Host: {host}:{port}\r\n"
                 f"Connection: close\r\n\r\n"
             ).encode()
-            writer.write(request)
-            await writer.drain()
+            try:
+                writer.write(request)
+                await writer.drain()
 
-            response = await asyncio.wait_for(reader.read(65536), timeout=self._config.heartbeat_timeout_s)
-            writer.close()
+                # Connection: close delimits the reply, which may span multiple reads.
+                response = bytearray()
+                async with asyncio.timeout(self._config.heartbeat_timeout_s):
+                    while len(response) < 65536:
+                        chunk = await reader.read(65536 - len(response))
+                        if not chunk:
+                            break
+                        response.extend(chunk)
+            finally:
+                writer.close()
 
             # Parse response body
             parts = response.split(b"\r\n\r\n", 1)
