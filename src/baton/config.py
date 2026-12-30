@@ -10,9 +10,11 @@ deploy, and security sections via load_circuit_config / save_circuit_config.
 
 from __future__ import annotations
 
+import os
+import secrets
+import stat
 from collections.abc import Mapping
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 import yaml
 
@@ -67,14 +69,29 @@ def save_circuit(circuit: CircuitSpec, project_dir: str | Path) -> None:
     """Save CircuitSpec to baton.yaml in the given directory."""
     path = Path(project_dir) / CONFIG_FILENAME
     data = _serialize_circuit(circuit)
-    f = NamedTemporaryFile(mode="w", dir=path.parent, delete=False)
-    temp_path = Path(f.name)
+    if path.is_symlink():
+        path = path.resolve()
     try:
-        with f:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        mode = None
+
+    # Keep relative paths short and let the umask set new boards' permissions.
+    temp_path = path.with_name(f".{secrets.token_urlsafe(6)}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = os.open(temp_path, flags, 0o666 if mode is None else 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
             yaml.dump(data, f, default_flow_style=False, sort_keys=False)
+        if mode is not None:
+            temp_path.chmod(mode)
         temp_path.replace(path)
-    finally:
-        temp_path.unlink(missing_ok=True)
+    except BaseException as error:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError as cleanup_error:
+            error.add_note(f"Could not remove {temp_path}: {cleanup_error}")
+        raise
 
 
 def load_circuit_config(project_dir: str | Path) -> CircuitConfig:

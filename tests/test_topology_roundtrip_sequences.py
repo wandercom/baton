@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import random
+import stat
+from pathlib import Path
 
 import pytest
 
@@ -73,6 +76,80 @@ def _rename(spec, old, new):
             for edge in spec.edges
         ],
     })
+
+
+def test_interrupted_repeat_save(board, project_dir, monkeypatch):
+    save_circuit(board, project_dir)
+    path = project_dir / config.CONFIG_FILENAME
+    before = path.read_bytes()
+
+    def fail_dump(*args, **kwargs):
+        raise OSError("interrupted save")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(config.yaml, "dump", fail_dump)
+        with pytest.raises(OSError, match="interrupted save"):
+            save_circuit(board, project_dir)
+
+    loaded = load_circuit(project_dir)
+    assert path.read_bytes() == before
+    assert loaded == board
+
+
+def test_save_through_symlink(board, project_dir):
+    target = project_dir / "shared.yaml"
+    target.write_text("")
+    path = project_dir / config.CONFIG_FILENAME
+    path.symlink_to(target.name)
+    save_circuit(board, project_dir)
+    assert path.is_symlink()
+    assert load_circuit(project_dir) == board
+
+
+def test_new_board_uses_default_mode(board, project_dir):
+    reference = project_dir / "reference"
+    reference.write_text("")
+    path = project_dir / config.CONFIG_FILENAME
+    save_circuit(board, project_dir)
+    assert stat.S_IMODE(path.stat().st_mode) == stat.S_IMODE(reference.stat().st_mode)
+
+
+def test_save_preserves_existing_mode(board, project_dir):
+    path = project_dir / config.CONFIG_FILENAME
+    save_circuit(board, project_dir)
+    path.chmod(0o664)
+    save_circuit(board, project_dir)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o664
+
+
+def test_relative_save_keeps_short_relative_paths(board, project_dir, monkeypatch):
+    monkeypatch.chdir(project_dir)
+    replace = os.replace
+
+    def check_paths(source, destination):
+        assert not Path(source).is_absolute()
+        assert len(str(source)) <= len(config.CONFIG_FILENAME)
+        assert Path(destination) == Path(config.CONFIG_FILENAME)
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", check_paths)
+    save_circuit(board, ".")
+    assert load_circuit(".") == board
+
+
+def test_cleanup_failure_preserves_save_error(board, project_dir, monkeypatch):
+    def fail_dump(*args, **kwargs):
+        raise OSError("interrupted save")
+
+    def fail_cleanup(*args, **kwargs):
+        raise OSError("cleanup failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(config.yaml, "dump", fail_dump)
+        patch.setattr(Path, "unlink", fail_cleanup)
+        with pytest.raises(OSError, match="interrupted save") as error:
+            save_circuit(board, project_dir)
+    assert any("cleanup failed" in note for note in error.value.__notes__)
 
 
 @pytest.mark.parametrize("seed", range(10))
