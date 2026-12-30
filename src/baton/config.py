@@ -69,12 +69,15 @@ def save_circuit(circuit: CircuitSpec, project_dir: str | Path) -> None:
     """Save CircuitSpec to baton.yaml in the given directory."""
     path = Path(project_dir) / CONFIG_FILENAME
     data = _serialize_circuit(circuit)
-    if path.is_symlink():
-        path = path.resolve()
     try:
         mode = stat.S_IMODE(path.stat().st_mode)
     except FileNotFoundError:
         mode = None
+
+    # Stat first to reject link loops. Keep '..' so the filesystem checks
+    # every intermediate directory even when the final file is missing.
+    while path.is_symlink():
+        path = path.parent / path.readlink()
 
     # Keep relative paths short and let the umask set new boards' permissions.
     temp_path = path.with_name(f".{secrets.token_urlsafe(6)}")

@@ -106,6 +106,25 @@ def test_save_through_symlink(board, project_dir):
     assert load_circuit(project_dir) == board
 
 
+@pytest.mark.parametrize("directory_exists", [False, True])
+def test_save_through_symlink_with_parent_step(project_dir, directory_exists):
+    target = project_dir / "shared.yaml"
+    target.write_bytes(b"name: original\n")
+    path = project_dir / config.CONFIG_FILENAME
+    path.symlink_to("missing/../shared.yaml")
+    replacement = CircuitSpec(name="replacement")
+
+    if directory_exists:
+        (project_dir / "missing").mkdir()
+        save_circuit(replacement, project_dir)
+        assert load_circuit(project_dir) == replacement
+    else:
+        with pytest.raises(FileNotFoundError):
+            save_circuit(replacement, project_dir)
+        assert target.read_bytes() == b"name: original\n"
+    assert path.readlink() == Path("missing/../shared.yaml")
+
+
 def test_new_board_uses_default_mode(board, project_dir):
     reference = project_dir / "reference"
     reference.write_text("")
