@@ -17,6 +17,10 @@ from baton.schemas import (
 )
 
 
+class PortExhaustionError(RuntimeError):
+    """No automatic ports remain for circuit derivation."""
+
+
 def load_manifests(service_dirs: list[str | Path]) -> list[ServiceManifest]:
     """Load manifests from multiple service directories.
 
@@ -101,4 +105,4 @@ def _next_port(used: set[int]) -> int:
     for port in range(DEFAULT_PORT_START, DEFAULT_PORT_MAX + 1):
         if port not in used:
             return port
-    raise RuntimeError("No available ports in range")
+    raise PortExhaustionError("No available ports in range")

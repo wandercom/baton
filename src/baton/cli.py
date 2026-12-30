@@ -14,6 +14,7 @@ from pathlib import Path
 
 from baton.circuit import add_edge, add_node, remove_edge, remove_node, set_contract
 from baton.config import CONFIG_FILENAME, load_circuit, load_circuit_config, save_circuit, save_circuit_config, _serialize_circuit_config
+from baton.registry import PortExhaustionError
 from baton.schemas import AdapterState, CircuitSpec, CollapseLevel, NodeStatus, ServiceSlot, service_port_for
 from baton.state import ensure_baton_dir, load_circuit_spec, load_state, save_state
 
@@ -484,7 +485,7 @@ def main(argv: list[str] | None = None) -> int:
         if inspect.iscoroutine(result):
             return asyncio.run(result)
         return result
-    except (ValueError, FileNotFoundError) as e:
+    except (ValueError, FileNotFoundError, PortExhaustionError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

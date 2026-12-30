@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from baton.cli import main
+from baton.config import CONFIG_FILENAME, load_circuit
 from baton.manifest import MANIFEST_FILENAME
 from baton.registry import derive_circuit, load_manifests
 from baton.schemas import DependencySpec, EdgeSpec, ServiceManifest
@@ -43,6 +45,32 @@ def test_duplicate_fixed_port():
     manifests = [ServiceManifest(name=name, port=9001) for name in ("n0", "n1")]
     with pytest.raises(ValueError, match="Port conflict"):
         derive_circuit(manifests)
+
+
+@pytest.mark.parametrize("fixed_port", [8080, 9001])
+def test_derive_save_at_port_limit(tmp_path: Path, capsys, fixed_port):
+    config = tmp_path / CONFIG_FILENAME
+    config.write_text("name: test\n")
+    before = config.read_bytes()
+    for i in range(1000):
+        d = tmp_path / f"d{i:03d}"
+        d.mkdir()
+        data = {"name": f"n{i}"}
+        if i == 999:
+            data["port"] = fixed_port
+        _write_manifest(d, data)
+
+    rc = main(["service", "derive", "--save", "--dir", str(tmp_path)])
+    if fixed_port == 9001:
+        assert rc == 1
+        assert capsys.readouterr().err == "Error: No available ports in range\n"
+        assert config.read_bytes() == before
+    else:
+        assert rc == 0
+        circuit = load_circuit(tmp_path)
+        assert len(circuit.nodes) == 1000
+        assert circuit.node_by_name("n998").port == 9999
+        assert circuit.node_by_name("n999").port == 8080
 
 
 def test_duplicate_manifest_name(tmp_path: Path):
