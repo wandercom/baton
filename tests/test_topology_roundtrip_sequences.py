@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from baton import config, mcp_server
+from baton import cli, config, mcp_server
 from baton.circuit import add_edge, add_node, remove_edge, remove_node
 from baton.config import load_circuit, save_circuit
 from baton.dashboard_server import DashboardServer
@@ -104,6 +104,24 @@ def test_save_through_symlink(board, project_dir):
     save_circuit(board, project_dir)
     assert path.is_symlink()
     assert load_circuit(project_dir) == board
+
+
+@pytest.mark.parametrize("target", ["shared.yaml", "shared.yaml/"])
+def test_init_through_dangling_symlink(project_dir, monkeypatch, target):
+    monkeypatch.chdir(project_dir)
+    os.symlink(target, "baton.yaml")
+
+    result = cli.main(["init", ".", "--name", "replacement"])
+
+    assert os.readlink("baton.yaml") == target
+    if target.endswith("/"):
+        assert result == 1
+        assert not Path("shared.yaml").exists()
+        with pytest.raises(FileNotFoundError):
+            load_circuit(".")
+    else:
+        assert result == 0
+        assert load_circuit(".") == CircuitSpec(name="replacement")
 
 
 @pytest.mark.parametrize("directory_exists", [False, True])

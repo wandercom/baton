@@ -77,7 +77,11 @@ def save_circuit(circuit: CircuitSpec, project_dir: str | Path) -> None:
     # Stat first to reject link loops. Keep '..' so the filesystem checks
     # every intermediate directory even when the final file is missing.
     while path.is_symlink():
-        path = path.parent / path.readlink()
+        target = os.readlink(path)
+        # Path strips trailing slashes and '/.', which require a directory.
+        if mode is None and os.path.basename(target) in ("", "."):
+            raise FileNotFoundError(target)
+        path = path.parent / target
 
     # Keep relative paths short and let the umask set new boards' permissions.
     temp_path = path.with_name(f".{secrets.token_urlsafe(6)}")
