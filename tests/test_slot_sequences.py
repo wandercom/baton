@@ -173,7 +173,7 @@ async def test_swap_keeps_egress_mocked(tmp_path, simulated_runtime):
         name="payments",
         nodes=[
             NodeSpec(name="api", port=17000),
-            NodeSpec(name="stripe", port=17001, role="egress"),
+            NodeSpec(name="flumzot", port=17001, role="egress"),
         ],
     )
     save_circuit(circuit, tmp_path)
@@ -183,12 +183,14 @@ async def test_swap_keeps_egress_mocked(tmp_path, simulated_runtime):
         await manager.slot("api", "v1")
         before = load_state(tmp_path)
         assert before is not None
+        assert "api" in before.adapters
+        assert "flumzot" in before.adapters
         assert before.live_nodes == ["api"]
         assert before.collapse_level == CollapseLevel.PARTIAL
         with pytest.raises(ValueError, match="Cannot swap.*egress"):
-            await manager.swap("stripe", "v2")
+            await manager.swap("flumzot", "v2")
         assert load_state(tmp_path) == manager.state == before
-        assert manager._process_mgr.get_pid("stripe") is None
+        assert manager._process_mgr.get_pid("flumzot") is None
     finally:
         await manager.down()
 
