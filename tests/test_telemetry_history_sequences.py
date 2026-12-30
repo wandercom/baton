@@ -135,6 +135,23 @@ def test_metrics_last(history: History, capsys, limit: int):
     history.check_disk()
 
 
+@pytest.mark.parametrize("options", [[], ["--node", "api"]])
+def test_metrics_zero_trailing_blank(project_dir: Path, monkeypatch, capsys, options: list[str]):
+    monkeypatch.chdir(project_dir)
+    path = project_dir / ".baton" / METRICS_FILE
+    path.parent.mkdir()
+    data = (
+        '{"timestamp":"2024-01-01T00:00:00Z","nodes":{"api":{"name":"api"},'
+        '"service":{"name":"service"},"db":{"name":"db"}}}\n\n'
+    )
+    path.write_text(data)
+    assert main(["metrics", "--last", "0", *options]) == 0
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert output.out == "[]\n"
+    assert path.read_text() == data
+
+
 @pytest.mark.parametrize("limit", [1, 0])
 def test_metrics_empty_prometheus(project_dir: Path, monkeypatch, capsys, limit: int):
     monkeypatch.chdir(project_dir)
