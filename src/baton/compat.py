@@ -221,6 +221,24 @@ class RuntimeValidationResult:
             self.compatible = False
 
 
+async def service_reachable(host: str, port: int) -> bool:
+    """Allow a starting service three attempts to accept a connection."""
+    for attempt in range(3):
+        try:
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port),
+                timeout=2.0,
+            )
+            writer.close()
+            await writer.wait_closed()
+            return True
+        except (asyncio.TimeoutError, ConnectionRefusedError, OSError):
+            if attempt < 2:
+                await asyncio.sleep(0.5)
+
+    return False
+
+
 async def validate_service_runtime(
     host: str,
     port: int,
@@ -254,24 +272,8 @@ async def validate_service_runtime(
         result.reachable = True
         return result
 
-    # Check reachability first (with retries for startup race)
-    reachable = False
-    for attempt in range(3):
-        try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port),
-                timeout=2.0,
-            )
-            writer.close()
-            await writer.wait_closed()
-            reachable = True
-            break
-        except (asyncio.TimeoutError, ConnectionRefusedError, OSError):
-            if attempt < 2:
-                await asyncio.sleep(0.5)
-
-    result.reachable = reachable
-    if not reachable:
+    result.reachable = await service_reachable(host, port)
+    if not result.reachable:
         result.compatible = False
         result.issues.append(CompatIssue(
             consumer="runtime",

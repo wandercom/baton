@@ -16,6 +16,7 @@ from baton.cli import _cmd_status
 from baton.collapse import compute_mock_backends
 from baton.config import load_circuit, save_circuit
 from baton.lifecycle import LifecycleManager
+from baton.routing import ab_split
 from baton.schemas import CircuitSpec, CollapseLevel, NodeSpec, NodeStatus
 from baton.state import load_state
 
@@ -51,8 +52,11 @@ def boot(project_dir, monkeypatch):
         if command == "broken":
             raise FileNotFoundError(command)
         pid = 1000 + len(launches)
-        endpoints[pid] = ("127.0.0.1", int(kwargs["env"]["BATON_SERVICE_PORT"]))
-        return MagicMock(
+        address = ("127.0.0.1", int(kwargs["env"]["BATON_SERVICE_PORT"]))
+        if address in endpoints.values() or address[1] in listeners:
+            raise OSError("Address already in use")
+        endpoints[pid] = address
+        process = MagicMock(
             spec=asyncio.subprocess.Process,
             pid=pid,
             stdout=None,
@@ -60,8 +64,18 @@ def boot(project_dir, monkeypatch):
             returncode=None,
         )
 
+        async def exited():
+            endpoints.pop(pid)
+            process.returncode = 0
+            return 0
+
+        process.wait.side_effect = exited
+        return process
+
     async def connect(host, port):
-        pid = manager._process_mgr.get_pid("b__swap")
+        pid = manager._process_mgr.get_pid("c__swap")
+        if pid is None:
+            pid = manager._process_mgr.get_pid("b__swap")
         if pid is None:
             pid = manager._process_mgr.get_pid("b")
         assert (host, port) == endpoints[pid]
@@ -337,9 +351,10 @@ async def test_launch_failure(boot, live):
         await _live(manager, get)
 
 
+@pytest.mark.parametrize("contract", [True, False])
 @_run
-async def test_unreachable_replacement(boot, monkeypatch):
-    manager, get, _ = await boot(contract=True)
+async def test_unreachable_replacement(boot, monkeypatch, contract):
+    manager, get, _ = await boot(contract=contract)
     before = _snapshot(manager)
     with monkeypatch.context() as patch:
         probe = AsyncMock(side_effect=ConnectionRefusedError)
@@ -407,3 +422,139 @@ async def test_drain_exception(boot, monkeypatch):
         with pytest.raises(RuntimeError, match="drain interrupted"):
             await manager.swap("b", "v2")
     await _unchanged(manager, get, before)
+
+
+@_run
+async def test_swap_refuses_weighted_mock(boot):
+    manager, get, launches = await boot()
+    backend = manager.adapters["b"].backend
+    routing = ab_split(backend.host, backend.port, backend.port)
+    manager.set_routing("b", routing)
+    before = _snapshot(manager)
+    with pytest.raises(RuntimeError, match="routing"):
+        await manager.swap("b", "v2")
+    assert launches == []
+    assert manager.adapters["b"].routing == routing
+    await _unchanged(manager, get, before)
+
+
+@_run
+async def test_route_after_swap(boot):
+    manager, _, _ = await boot()
+    await manager.swap("b", "v2")
+    adapter = manager.adapters["b"]
+    await manager.route_ab("b", "v3")
+    a, b = adapter.routing.targets
+    assert (a.host, a.port) == (adapter.backend.host, adapter.backend.port)
+    assert b.port != a.port
+    assert manager._process_mgr.is_running("b__b")
+
+
+@_run
+async def test_retry_cancelled_down(boot, monkeypatch, capsys):
+    manager, _, _ = await boot()
+    adapter = manager.adapters["b"]
+    server = adapter._server
+    entered = asyncio.Event()
+
+    async def pause(timeout):
+        entered.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(adapter, "drain", pause)
+        async with asyncio.timeout(2):
+            task = asyncio.create_task(manager.down())
+            await entered.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    await manager.down()
+    server.close.assert_called_once()
+    server.wait_closed.assert_awaited_once()
+    _down(manager, capsys)
+
+
+@_run
+async def test_swap_does_not_resume_teardown(boot, monkeypatch, capsys):
+    manager, _, _ = await boot()
+    adapter = manager.adapters["b"]
+    drain = adapter.drain
+    swapping, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def pause(timeout):
+        await drain(timeout=timeout)
+        if not swapping.is_set():
+            swapping.set()
+            await closing.wait()
+        else:
+            closing.set()
+            await release.wait()
+
+    monkeypatch.setattr(adapter, "drain", pause)
+    async with asyncio.timeout(4):
+        swap = asyncio.create_task(manager.swap("b", "v2"))
+        await swapping.wait()
+        down = asyncio.create_task(manager.down())
+        try:
+            await swap
+            assert adapter._draining
+        finally:
+            release.set()
+            await down
+    assert not adapter._draining
+    _down(manager, capsys)
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+@_run
+async def test_retirement_holds_port_until_exit(boot, cancel):
+    manager, get, _ = await boot(partial=True)
+    manager.adapters["c"].set_backend(
+        compute_mock_backends(load_circuit(manager.project_dir), live_nodes=set())["c"]
+    )
+    await manager.swap("b", "v2")
+    old = manager._process_mgr.processes["b"].process
+    port = manager.adapters["b"].backend.port
+    entered, release = asyncio.Event(), asyncio.Event()
+    exited = old.wait.side_effect
+
+    async def wait():
+        entered.set()
+        await release.wait()
+        return await exited()
+
+    old.wait.side_effect = wait
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(manager.swap("b", "v3"))
+        await entered.wait()
+        try:
+            if cancel:
+                task.cancel()
+            else:
+                await manager.swap("c", "other")
+                assert manager.adapters["c"].backend.port != port
+        finally:
+            release.set()
+            assert await task is None
+    assert old.returncode == 0
+    if cancel:
+        await _live(manager, get, "v3", CollapseLevel.PARTIAL)
+    else:
+        assert set(load_state(manager.project_dir).live_nodes) == {"b", "c"}
+        await get()
+
+
+@_run
+async def test_launcher_reserves_port_until_exit(boot):
+    manager, _, _ = await boot(wired=False)
+    processes = manager._process_mgr
+    env = {"BATON_SERVICE_PORT": "37001"}
+    first = await processes.start("first", "v1", env=env)
+    first.process.terminate()
+    with pytest.raises(OSError, match="Address already in use"):
+        await processes.start("second", "v2", env=env)
+    await processes.stop("first")
+    await processes.start("second", "v2", env=env)
+    assert processes.is_running("second")
+    await manager.down()

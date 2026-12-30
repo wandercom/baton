@@ -80,7 +80,8 @@ class LifecycleManager:
         self.project_dir = Path(project_dir)
         self._adapters: dict[str, Adapter] = {}
         self._controls: dict[str, AdapterControlServer] = {}
-        self._swap_ports: dict[str, int] = {}
+        self._swap_ports: dict[str, tuple[int, int]] = {}
+        self._closing: dict[str, Adapter] = {}
         self._process_mgr = ProcessManager()
         self._circuit: CircuitSpec | None = None
         self._state: CircuitState | None = None
@@ -196,17 +197,19 @@ class LifecycleManager:
             self._cert_manager = None
 
         # Detach before stopping processes so pending swaps cannot publish.
-        adapters, self._adapters = self._adapters, {}
+        self._closing.update(self._adapters)
+        self._adapters = {}
         await self._process_mgr.stop_all()
 
         for name, control in self._controls.items():
             await control.stop()
         self._controls.clear()
 
-        for adapter in adapters.values():
+        for name, adapter in list(self._closing.items()):
             try:
                 await adapter.drain(timeout=5.0)
                 await adapter.stop()
+                del self._closing[name]
             finally:
                 adapter.resume()
 
@@ -347,37 +350,55 @@ class LifecycleManager:
         if adapter.routing and adapter.routing.locked:
             raise RuntimeError(f"Cannot swap in '{node_name}': routing config is locked")
 
-        # Reserve the port before the first await. A wired mock can keep
-        # listening on the default port even after a successful swap.
-        service_port = service_port_for(adapter.node.port)
-        if adapter.backend.is_configured:
-            occupied = set(self._swap_ports.values())
-            for current in self._adapters.values():
-                occupied.update((
-                    current.node.port, current.node.management_port,
-                    current.backend.port, service_port_for(current.node.port),
-                ))
-            instance = 1
-            while service_port in occupied:
-                service_port = service_port_for(adapter.node.port, instance=instance)
-                instance += 1
+        if adapter.routing:
+            raise RuntimeError(f"Cannot swap '{node_name}' while routing is configured")
 
-        self._swap_ports[node_name] = service_port
+        # Hold both ports through process exit, including after publication.
+        service_port = self._available_port(adapter)
+        self._swap_ports[node_name] = (service_port, adapter.backend.port)
+        committed = False
         temp_name = f"{node_name}__swap"
         try:
-            await self._swap(adapter, temp_name, service_port, command, env, validate)
+            committed = await self._swap(adapter, temp_name, service_port, command, env, validate)
         finally:
-            adapter.resume()
             try:
                 if temp_name in self._process_mgr._processes:
-                    await self._process_mgr.stop(temp_name)
+                    # stop removes the process from the registry before waiting.
+                    # Finish reaping it even if the caller cancels after commit.
+                    cleanup = asyncio.create_task(self._process_mgr.stop(temp_name))
+                    cancelled = False
+                    while not cleanup.done():
+                        try:
+                            await asyncio.shield(cleanup)
+                        except asyncio.CancelledError:
+                            cancelled = True
+                    cleanup.result()
+                    if cancelled and not committed:
+                        raise asyncio.CancelledError
             finally:
                 del self._swap_ports[node_name]
+
+    def _available_port(self, adapter: Adapter) -> int:
+        """Avoid listeners, wired mocks, active routes and pending swaps."""
+        occupied = {port for pair in self._swap_ports.values() for port in pair}
+        for current in self._adapters.values():
+            occupied.update((current.node.port, current.node.management_port, current.backend.port))
+            if current is not adapter or current.backend.is_configured:
+                occupied.add(service_port_for(current.node.port))
+            if current.routing:
+                occupied.update(target.port for target in current.routing.targets)
+
+        instance = 0
+        while True:
+            port = service_port_for(adapter.node.port, instance=instance)
+            if port not in occupied:
+                return port
+            instance += 1
 
     async def _swap(
         self, adapter: Adapter, temp_name: str, service_port: int,
         command: str, env: dict[str, str] | None, validate: bool,
-    ) -> None:
+    ) -> bool:
         node = adapter.node
         node_name = node.name
         env = dict(env or {})
@@ -392,11 +413,12 @@ class LifecycleManager:
         await asyncio.sleep(0.5)
 
         if self._adapters.get(node_name) is not adapter:
-            return
+            return False
 
-        # Runtime interface validation (if node has a contract)
+        from baton.compat import service_reachable, validate_service_runtime
+
+        probed = False
         if validate and node.contract and node.proxy_mode == "http":
-            from baton.compat import validate_service_runtime
             validation = await validate_service_runtime(
                 "127.0.0.1", service_port,
                 node.contract, base_dir=self.project_dir,
@@ -411,9 +433,24 @@ class LifecycleManager:
                     f"Service failed interface validation for [{node_name}]: {issues_str}"
                 )
 
-        await adapter.drain(timeout=10.0)
+            probed = validation.probed_endpoints > 0
+
+        if not probed and not await service_reachable("127.0.0.1", service_port):
+            raise ValueError(f"Service unreachable at 127.0.0.1:{service_port}")
+
         if self._adapters.get(node_name) is not adapter:
-            return
+            return False
+        try:
+            await adapter.drain(timeout=10.0)
+        finally:
+            # Detachment transfers ownership of draining to down().
+            if self._adapters.get(node_name) is adapter:
+                adapter.resume()
+        if self._adapters.get(node_name) is not adapter:
+            return False
+
+        if adapter.routing:
+            raise RuntimeError(f"Cannot swap '{node_name}' while routing is configured")
 
         # Publish without yielding. Until this point the old backend is intact.
         processes = self._process_mgr._processes
@@ -455,6 +492,7 @@ class LifecycleManager:
             )
         except OSError:
             logger.exception(f"Could not record swap event for [{node_name}]")
+        return True
 
     def _save_membership(self, replacement: AdapterState | None = None) -> None:
         """Persist adapter records and their live membership together."""
@@ -586,7 +624,7 @@ class LifecycleManager:
             raise RuntimeError(f"Cannot route_ab on '{node_name}': routing config is locked")
 
         node = adapter.node
-        port_a = service_port_for(node.port)
+        port_a = adapter.backend.port
 
         # Verify instance A is running
         if not self._process_mgr.is_running(node_name) and not adapter.backend.is_configured:
@@ -601,7 +639,7 @@ class LifecycleManager:
             if node_name in self._process_mgr._processes:
                 self._process_mgr._processes[key_a] = self._process_mgr._processes.pop(node_name)
 
-        port_b = service_port_for(node.port, instance=1)
+        port_b = self._available_port(adapter)
         env_b = {
             "BATON_SERVICE_PORT": str(port_b),
             "BATON_NODE_NAME": node_name,
@@ -617,6 +655,7 @@ class LifecycleManager:
 
         from baton.routing import ab_split
         config = ab_split("127.0.0.1", port_a, port_b, pct_a=split[0])
+        config.targets[0] = config.targets[0].model_copy(update={"host": adapter.backend.host})
         adapter.set_routing(config)
 
         if self._state:
