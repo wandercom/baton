@@ -431,6 +431,7 @@ class LifecycleManager:
             state = self._state.adapters[name]
             state.status = NodeStatus.ACTIVE
             state.service.is_mock = name not in live
+            state.collapse_managed = True
 
         self._state.live_nodes = sorted(live)
         self._state.collapse_level = self._compute_collapse_level()

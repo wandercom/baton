@@ -336,6 +336,114 @@ def test_restore_running_targets_after_port_collision(project, name):
     command(project, circuit, "b", during_run=exercise)
 
 
+@pytest.mark.parametrize("first", [1, 0])
+def test_overlapping_attachments_restore_mock(project, first):
+    node = NodeSpec(name="a", port=8001, role=NodeRole.INGRESS)
+    save_circuit(CircuitSpec(nodes=[node]), project)
+    mgr = lifecycle.LifecycleManager(project)
+    args = argparse.Namespace(
+        dir=str(project), node="a", service_cmd="test", skip_validate=True,
+        live="", adapter_host="127.0.0.1", mock_host="127.0.0.1",
+    )
+    listeners = {}
+
+    async def listen(handler, host, port, **kwargs):
+        listeners[port] = MemoryServer(handler)
+        return listeners[port]
+
+    async def post(host, port, path, payload):
+        assert path == "/backend"
+        return mgr._controls["a"]._handle_set_backend(json.dumps(payload).encode())
+
+    async def exercise(event):
+        adapter = mgr.adapters["a"]
+        assert adapter.backend.port == 28001
+        loop = asyncio.get_running_loop()
+        stops = [loop.create_future(), loop.create_future()]
+        ready = [loop.create_future(), loop.create_future()]
+        tasks = []
+
+        async def wait_for_detach(event):
+            index = len(tasks) - 1
+            ready[index].set_result(None)
+            await stops[index]
+
+        with (
+            patch.object(cli, "_control_post", post),
+            patch("baton.process.ProcessManager", autospec=True) as process,
+            patch.object(cli.socket, "socket") as sock,
+            patch.object(asyncio, "sleep", AsyncMock()),
+            patch.object(asyncio.Event, "wait", wait_for_detach),
+            patch.object(loop, "add_signal_handler"),
+        ):
+            for i, port in enumerate((30000, 30001)):
+                sock.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", port)
+                process.return_value.start.return_value = SimpleNamespace(pid=port + 100)
+                tasks.append(loop.create_task(cli._cmd_slot_attach(args, load_state(project))))
+                await asyncio.wait((ready[i], tasks[i]), return_when=asyncio.FIRST_COMPLETED)
+                assert not tasks[i].done()
+                assert adapter.backend.port == port
+            stops[first].set_result(True)
+            assert await tasks[first] == 0
+            remaining = adapter.backend.port
+            stops[1 - first].set_result(True)
+            assert await tasks[1 - first] == 0
+            assert process.return_value.stop.await_count == 2
+        assert adapter.backend.port == 28001
+        assert listeners[28001].closes == 0
+        assert remaining == 30001 - first
+        saved = load_state(project)
+        assert saved.adapters["a"].service.pid == 0
+        assert saved.adapters["a"].service.is_mock
+        assert saved.live_nodes == [] and saved.collapse_level == "full_mock"
+        with redirect_stdout(io.StringIO()) as output:
+            assert cli._cmd_status(args) == 0
+        assert "State:   full_mock" in output.getvalue()
+        assert "Live:" not in output.getvalue()
+        return True
+
+    with (
+        patch.object(lifecycle, "LifecycleManager", lambda directory: mgr),
+        patch.object(asyncio, "start_server", listen),
+        patch.object(asyncio, "get_event_loop", return_value=Mock()),
+        patch.object(asyncio.Event, "wait", exercise),
+    ):
+        assert asyncio.run(cli._cmd_collapse(args)) == 0
+    assert all(server.closes == 1 for server in listeners.values())
+
+
+def test_unslot_selected_live_without_mock(project):
+    async def exercise(mgr):
+        args = argparse.Namespace(dir=str(project), node="a")
+        original = mgr.adapters["a"].backend
+
+        async def post(host, port, path, payload):
+            return mgr._controls["a"]._handle_set_backend(json.dumps(payload).encode())
+
+        with patch.object(cli, "_control_post", post), patch.object(cli, "_owner_alive", return_value=True):
+            assert await cli._cmd_unslot(args) == 1
+        assert mgr.adapters["a"].backend == original
+        assert load_state(project).live_nodes == ["a"]
+
+    command(project, Model().change("1024"), "a", during_run=exercise)
+
+
+def test_cancel_first_mock_close_releases_listeners(project):
+    closed = MemoryServer.wait_closed
+    interrupted = False
+
+    async def interrupt(server):
+        nonlocal interrupted
+        await closed(server)
+        if not interrupted:
+            interrupted = True
+            raise asyncio.CancelledError
+
+    with patch.object(MemoryServer, "wait_closed", interrupt):
+        command(project, Model().change("none"), "")
+    assert interrupted
+
+
 def test_second_mock_bind_releases_all_listeners(project):
     command(project, Model().change("none"), "", fail_bind=True)
 
