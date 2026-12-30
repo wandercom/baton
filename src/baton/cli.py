@@ -1268,34 +1268,42 @@ async def _cmd_route_set(args: argparse.Namespace) -> int:
     )
 
     remote = getattr(args, "remote", None)
-    if remote:
-        circuit = load_circuit(args.dir)
-        node = next((n for n in circuit.nodes if n.name == args.node), None)
-        if node is None:
-            print(f"Error: node '{args.node}' not found in circuit", file=sys.stderr)
-            return 1
-        remote_host, mgmt_port = _parse_remote(remote, node)
-        try:
-            status, body = await _control_post(
-                remote_host, mgmt_port, "/routing",
-                config.model_dump(),
-            )
-        except OSError as exc:
-            print(f"Error: remote /routing is unreachable: {exc}", file=sys.stderr)
-            return 1
-        if status != 200:
-            print(f"Error: remote /routing returned {status}: {body}", file=sys.stderr)
-            return 1
-        print(f"Routing config set for '{args.node}' via {remote_host}:{mgmt_port} (strategy: {args.strategy})")
-        return 0
+    if not remote:
+        from baton.lifecycle import LifecycleManager, running_manager
 
-    from baton.lifecycle import LifecycleManager
-    mgr = LifecycleManager(args.dir)
-    existing = load_state(args.dir)
-    if existing is None or not _owner_alive(existing):
-        await mgr.up(mock=False)
-    mgr.set_routing(args.node, config)
-    print(f"Routing config set for '{args.node}' (strategy: {args.strategy})")
+        owner = running_manager(args.dir)
+        mgr = owner or LifecycleManager(args.dir)
+        existing = load_state(args.dir)
+        if owner is None and (existing is None or not _owner_alive(existing)):
+            await mgr.up(mock=False)
+        if mgr.adapters:
+            try:
+                mgr.set_routing(args.node, config, persist=owner is None)
+            except RuntimeError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
+            print(f"Routing config set for '{args.node}' (strategy: {args.strategy})")
+            return 0
+
+    # A separate owner process can only be updated via its control server.
+    circuit = load_circuit(args.dir)
+    node = next((n for n in circuit.nodes if n.name == args.node), None)
+    if node is None:
+        print(f"Error: node '{args.node}' not found in circuit", file=sys.stderr)
+        return 1
+    remote_host, mgmt_port = _parse_remote(remote, node) if remote else (node.host, node.management_port)
+    try:
+        status, body = await _control_post(
+            remote_host, mgmt_port, "/routing",
+            config.model_dump(),
+        )
+    except OSError as exc:
+        print(f"Error: remote /routing is unreachable: {exc}", file=sys.stderr)
+        return 1
+    if status != 200:
+        print(f"Error: remote /routing returned {status}: {body}", file=sys.stderr)
+        return 1
+    print(f"Routing config set for '{args.node}' via {remote_host}:{mgmt_port} (strategy: {args.strategy})")
     return 0
 
 
