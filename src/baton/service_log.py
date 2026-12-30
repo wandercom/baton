@@ -145,20 +145,22 @@ class ServiceLogCollector:
     ) -> Iterator[dict]:
         """Yield recent records, then wait for and yield newly appended records."""
         path = Path(project_dir) / BATON_DIR / LOGS_FILE
-        while not path.exists():
-            # Once we start waiting, the first records are new appends.
-            if last_n == 0:
-                last_n = None
-            time.sleep(poll_interval)
+        try:
+            startup_end = path.stat().st_size
+        except FileNotFoundError:
+            startup_end = 0
+            while not path.exists():
+                time.sleep(poll_interval)
 
-        with open(path) as log_file:
-            history: list[str] = []
-            while True:
+        with open(path, "rb") as log_file:
+            history: list[bytes] = []
+            while last_n != 0 or log_file.tell() < startup_end:
                 offset = log_file.tell()
                 line = log_file.readline()
                 if not line:
                     break
-                if not line.endswith("\n"):
+                # A line completed after startup belongs to the live stream.
+                if not line.endswith(b"\n") or (last_n == 0 and log_file.tell() > startup_end):
                     log_file.seek(offset)
                     break
                 if last_n != 0:
@@ -176,7 +178,7 @@ class ServiceLogCollector:
             while True:
                 offset = log_file.tell()
                 line = log_file.readline()
-                if not line or not line.endswith("\n"):
+                if not line or not line.endswith(b"\n"):
                     log_file.seek(offset)
                     time.sleep(poll_interval)
                     continue

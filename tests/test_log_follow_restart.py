@@ -54,6 +54,35 @@ def test_logs_follow_zero_history(tmp_path, monkeypatch, capsys):
     assert "saved" not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("partial", [False, True])
+def test_zero_history_keeps_writes_during_startup(tmp_path, monkeypatch, baton_dir, partial):
+    path = baton_dir / service_log_module.LOGS_FILE
+    payload = json.dumps({"message": "first"})
+    split = 8 if partial else 0
+    path.write_text(json.dumps({"message": "saved"}) + "\n" + payload[:split])
+
+    def open_during_append(filename, *args, **kwargs):
+        # Finish the write after the initial file check but before the first read.
+        with path.open("a") as stream:
+            stream.write(payload[split:] + "\n")
+        ServiceLogCollector(tmp_path).handler("a", "stdout", "second")
+        return open(filename, *args, **kwargs)
+
+    monkeypatch.setattr(service_log_module, "open", open_during_append, raising=False)
+    assert _follow(tmp_path, monkeypatch, [], last_n=0) == [["first", "second"]]
+
+
+def test_zero_history_before_file_creation(tmp_path, monkeypatch):
+    def actions():
+        ServiceLogCollector(tmp_path).handler("a", "stdout", "first")
+        ServiceLogCollector(tmp_path).handler("a", "stdout", "second")
+        yield
+        yield
+
+    actual = _follow(tmp_path, monkeypatch, actions(), last_n=0)
+    assert actual == [[], ["first", "second"], []]
+
+
 @pytest.mark.parametrize("seed", range(10))
 def test_follow_matching_appends_once_across_restarts(tmp_path, monkeypatch, seed):
     rng = Random(seed)
