@@ -10,6 +10,9 @@ deploy, and security sections via load_circuit_config / save_circuit_config.
 
 from __future__ import annotations
 
+import os
+import secrets
+import stat
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -73,8 +76,36 @@ def save_circuit(
             raw = yaml.safe_load(f) or {}
         if "services" in raw:
             data["services"] = raw["services"]
-    with open(path, "w") as f:
-        yaml.dump(data, f, default_flow_style=False, sort_keys=False)
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        mode = None
+
+    # Stat first to reject link loops. Keep '..' so the filesystem checks
+    # every intermediate directory even when the final file is missing.
+    while path.is_symlink():
+        target = os.readlink(path)
+        # Path strips trailing slashes and '/.', which require a directory.
+        if mode is None and os.path.basename(target) in ("", "."):
+            raise FileNotFoundError(target)
+        path = path.parent / target
+
+    # Keep relative paths short and let the umask set new boards' permissions.
+    temp_path = path.with_name(f".{secrets.token_urlsafe(6)}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = os.open(temp_path, flags, 0o666 if mode is None else 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            yaml.dump(data, f, default_flow_style=False, sort_keys=False)
+        if mode is not None:
+            temp_path.chmod(mode)
+        temp_path.replace(path)
+    except BaseException as error:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError as cleanup_error:
+            error.add_note(f"Could not remove {temp_path}: {cleanup_error}")
+        raise
 
 
 def load_circuit_config(project_dir: str | Path) -> CircuitConfig:
