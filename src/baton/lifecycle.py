@@ -81,6 +81,7 @@ class LifecycleManager:
         self._adapters: dict[str, Adapter] = {}
         self._controls: dict[str, AdapterControlServer] = {}
         self._process_mgr = ProcessManager()
+        self._swapping: set[str] = set()
         self._circuit: CircuitSpec | None = None
         self._state: CircuitState | None = None
         self._span_exporter: SpanExporter | None = None
@@ -343,6 +344,19 @@ class LifecycleManager:
         if adapter.routing and adapter.routing.locked:
             raise RuntimeError(f"Cannot swap in '{node_name}': routing config is locked")
 
+        # Each node has one temporary process name. Reserve it before startup yields.
+        if node_name in self._swapping:
+            raise RuntimeError(f"Swap already in progress for '{node_name}'")
+        self._swapping.add(node_name)
+        try:
+            await self._swap(adapter, node_name, command, env, validate)
+        finally:
+            self._swapping.remove(node_name)
+
+    async def _swap(
+        self, adapter: Adapter, node_name: str, command: str,
+        env: dict[str, str] | None, validate: bool,
+    ) -> None:
         old_pid = self._process_mgr.get_pid(node_name)
 
         node = adapter.node
@@ -359,36 +373,37 @@ class LifecycleManager:
             temp_name, command, env=env,
             log_handler=self._log_collector.handler if self._log_collector else None,
         )
-        await asyncio.sleep(0.5)
-
-        # Runtime interface validation (if node has a contract)
-        if validate and node.contract and node.proxy_mode == "http":
-            from baton.compat import validate_service_runtime
-            validation = await validate_service_runtime(
-                "127.0.0.1", service_port,
-                node.contract, base_dir=self.project_dir,
-            )
-            if not validation.compatible:
-                await self._process_mgr.stop(temp_name)
-                issues_str = "; ".join(i.detail for i in validation.issues)
-                record_event(
-                    self.project_dir, EventType.VALIDATION_FAILED, node_name,
-                    detail=f"swap validation failed: {issues_str}",
-                )
-                raise ValueError(
-                    f"Service failed interface validation for [{node_name}]: {issues_str}"
-                )
-
-        # Routing can be locked during startup or while connections drain.
-        if adapter.routing and adapter.routing.locked:
-            await self._process_mgr.stop(temp_name)
-            raise RuntimeError(f"Cannot swap in '{node_name}': routing config is locked")
-
+        draining = False
         try:
+            await asyncio.sleep(0.5)
+
+            # Runtime interface validation (if node has a contract)
+            if validate and node.contract and node.proxy_mode == "http":
+                from baton.compat import validate_service_runtime
+                validation = await validate_service_runtime(
+                    "127.0.0.1", service_port,
+                    node.contract, base_dir=self.project_dir,
+                )
+                if not validation.compatible:
+                    issues_str = "; ".join(i.detail for i in validation.issues)
+                    record_event(
+                        self.project_dir, EventType.VALIDATION_FAILED, node_name,
+                        detail=f"swap validation failed: {issues_str}",
+                    )
+                    raise ValueError(
+                        f"Service failed interface validation for [{node_name}]: {issues_str}"
+                    )
+
+            # Routing can be locked during startup or while connections drain.
+            if adapter.routing and adapter.routing.locked:
+                raise RuntimeError(f"Cannot swap in '{node_name}': routing config is locked")
+
+            draining = True
             await adapter.drain(timeout=10.0)
             adapter.set_backend(BackendTarget(host="127.0.0.1", port=service_port))
-        except (RuntimeError, asyncio.CancelledError):
-            adapter.resume()
+        except (Exception, asyncio.CancelledError):
+            if draining:
+                adapter.resume()
             await self._process_mgr.stop(temp_name)
             raise
 

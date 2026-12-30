@@ -252,6 +252,59 @@ def test_lock_during_swap_keeps_serving(routed):
     _step(routed, "race")
 
 
+def test_overlapping_swap_cannot_replace_pending_candidate(routed):
+    processes = routed._process_mgr
+    first = routed.swap("n", "sleep 62")
+    assert first.send(None) is None
+    candidate = processes.processes["n__swap"]
+    with pytest.raises(RuntimeError, match="already in progress"):
+        _finish(routed.swap("n", "sleep 63"))
+    assert processes.processes["n__swap"] is candidate
+    assert candidate.process.returncode is None
+    routed.lock_routing("n")
+    with pytest.raises(RuntimeError, match="locked"):
+        _finish(first)
+    assert candidate.process.returncode is not None
+    routed.unlock_routing("n")
+    _step(routed, "swap")
+
+
+def test_cancel_during_startup_stops_candidate(routed):
+    processes = routed._process_mgr
+    operation = routed.swap("n", "sleep 62")
+    assert operation.send(None) is None
+    candidate = processes.processes["n__swap"]
+    with pytest.raises(asyncio.CancelledError):
+        operation.throw(asyncio.CancelledError())
+    assert candidate.process.returncode is not None
+    assert "n__swap" not in processes.processes
+    _step(routed, "swap")
+
+
+def test_lock_during_drain_resumes_original_route(routed, monkeypatch):
+    adapter = routed.adapters["n"]
+    processes = routed._process_mgr
+    original = processes.processes["n"]
+
+    async def wait_for_connection():
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(adapter._drain_event, "wait", wait_for_connection)
+    adapter._active_connections = 1
+    operation = routed.swap("n", "sleep 62")
+    assert operation.send(None) is None
+    assert operation.send(None) is None
+    assert adapter._draining
+    routed.lock_routing("n")
+    adapter._active_connections = 0
+    with pytest.raises(RuntimeError, match="locked"):
+        _finish(operation)
+    assert processes.processes["n"] is original
+    assert processes.is_running("n")
+    assert "n__swap" not in processes.processes
+    assert [_probe(adapter) for _ in range(2)] == [200, 200]
+
+
 def test_locked_mock_preserves_process_and_saved_pid(routed):
     _step(routed, "lock")
     _step(routed, "mock")
