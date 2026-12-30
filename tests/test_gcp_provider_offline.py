@@ -102,6 +102,7 @@ def test_build_create_and_wire_services(client, circuit, target, monkeypatch):
         assert [port.container_port for port in container.ports] == [8080]
 
     update, = client.update_service.await_args_list
+    client.update_service.return_value.result.assert_awaited_once_with()
     service = update.kwargs["service"]
     assert service.name == API
     container, = service.template.containers
@@ -115,10 +116,14 @@ def test_build_create_and_wire_services(client, circuit, target, monkeypatch):
 
 def test_existing_worker_update_supplies_neighbor_url(client, circuit, target):
     client.create_service.side_effect = [operation(API_URL), RuntimeError("Already Exists")]
-    client.update_service.side_effect = [operation(WORKER_URL), operation()]
+    worker_update = operation(WORKER_URL)
+    neighbor_update = operation()
+    client.update_service.side_effect = [worker_update, neighbor_update]
     state = asyncio.run(GCPProvider().deploy(circuit, target))
 
     worker, api = [req.kwargs["service"] for req in client.update_service.await_args_list]
+    worker_update.result.assert_awaited_once_with()
+    neighbor_update.result.assert_awaited_once_with()
     assert worker.name == WORKER
     assert worker.template.containers[0].image == "gcr.io/demo-project/Demo_App-job-worker:latest"
     assert api.name == API
