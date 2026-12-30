@@ -27,7 +27,7 @@ WORKER_URL = "https://worker.example.invalid"
 @pytest.fixture
 def circuit():
     return CircuitSpec(
-        name="Demo_App",
+        name="demo-app",
         nodes=[
             NodeSpec(name="api", port=9080, metadata={"service_dir": "api"}),
             NodeSpec(name="job-worker", port=9081, metadata={"service_dir": "jobs"}),
@@ -61,8 +61,14 @@ def client(monkeypatch):
         EnvVar=SimpleNamespace,
     )
     policy = SimpleNamespace(Policy=SimpleNamespace, Binding=SimpleNamespace)
-    monkeypatch.setitem(sys.modules, "google.cloud", SimpleNamespace(run_v2=run_v2))
-    monkeypatch.setitem(sys.modules, "google.iam.v1", SimpleNamespace(policy_pb2=policy))
+    cloud = SimpleNamespace(run_v2=run_v2)
+    iam = SimpleNamespace(v1=SimpleNamespace(policy_pb2=policy))
+    monkeypatch.setitem(sys.modules, "google", SimpleNamespace(cloud=cloud, iam=iam))
+    monkeypatch.setitem(sys.modules, "google.cloud", cloud)
+    monkeypatch.setitem(sys.modules, "google.cloud.run_v2", run_v2)
+    monkeypatch.setitem(sys.modules, "google.iam", iam)
+    monkeypatch.setitem(sys.modules, "google.iam.v1", iam.v1)
+    monkeypatch.setitem(sys.modules, "google.iam.v1.policy_pb2", policy)
     return client
 
 
@@ -77,14 +83,49 @@ def test_project_required(client, circuit, method):
         asyncio.run(getattr(GCPProvider(), method)(circuit, DeploymentTarget(provider="gcp")))
 
 
-def test_build_create_and_wire_services(client, circuit, target, monkeypatch):
+def test_dotted_sdk_imports_use_fakes(client):
+    import google.cloud.run_v2 as run_v2
+    import google.iam.v1.policy_pb2 as policy
+
+    assert run_v2.ServicesAsyncClient() is client
+    assert policy.Policy is SimpleNamespace
+
+
+@pytest.fixture
+def builder(monkeypatch):
+    built = set()
+
+    async def build(node, service_dir, *, tag):
+        built.add(tag)
+
+    async def push(tag):
+        assert tag in built, f"push before build: {tag}"
+
     builder = AsyncMock()
+    builder.build.side_effect = build
+    builder.push.side_effect = push
     monkeypatch.setattr("baton.image.ImageBuilder", lambda *args, **kwargs: builder)
+    return builder
+
+
+def test_push_requires_completed_build(builder):
+    tag = "gcr.io/demo-project/demo-app-api:latest"
+    other = "gcr.io/demo-project/demo-app-job-worker:latest"
+    asyncio.run(builder.build("job-worker", "jobs", tag=other))
+    with pytest.raises(AssertionError, match="before build"):
+        asyncio.run(builder.push(tag))
+    asyncio.run(builder.build("api", "api", tag=tag))
+    asyncio.run(builder.push(tag))
+
+
+def test_build_create_and_wire_services(client, circuit, target, builder):
     target = target.model_copy(update={"config": {**target.config, "build": "true"}})
     state = asyncio.run(GCPProvider().deploy(circuit, target))
 
-    api_tag = "gcr.io/demo-project/Demo_App-api:latest"
-    worker_tag = "gcr.io/demo-project/Demo_App-job-worker:latest"
+    api_tag = "gcr.io/demo-project/demo-app-api:latest"
+    worker_tag = "gcr.io/demo-project/demo-app-job-worker:latest"
+    for push in builder.push.await_args_list:
+        assert push.args[0] == push.args[0].lower()
     assert builder.build.await_args_list == [
         call("api", "api", tag=api_tag),
         call("job-worker", "jobs", tag=worker_tag),
@@ -94,11 +135,15 @@ def test_build_create_and_wire_services(client, circuit, target, monkeypatch):
     assert all(state.adapters[n].status == NodeStatus.ACTIVE for n in state.live_nodes)
 
     api, worker = client.create_service.await_args_list
-    for request, name, tag in [(api, API, api_tag), (worker, WORKER, worker_tag)]:
+    for request, name, tag, node in [
+        (api, API, api_tag, "api"),
+        (worker, WORKER, worker_tag, "job-worker"),
+    ]:
         assert request.kwargs["parent"] == PARENT
         assert request.kwargs["service_id"] == name.rsplit("/", 1)[1]
         container, = request.kwargs["service"].template.containers
         assert container.image == tag
+        assert [(var.name, var.value) for var in container.env] == [("BATON_NODE_NAME", node)]
         assert [port.container_port for port in container.ports] == [8080]
 
     update, = client.update_service.await_args_list
@@ -125,7 +170,7 @@ def test_existing_worker_update_supplies_neighbor_url(client, circuit, target):
     worker_update.result.assert_awaited_once_with()
     neighbor_update.result.assert_awaited_once_with()
     assert worker.name == WORKER
-    assert worker.template.containers[0].image == "gcr.io/demo-project/Demo_App-job-worker:latest"
+    assert worker.template.containers[0].image == "gcr.io/demo-project/demo-app-job-worker:latest"
     assert api.name == API
     env = {var.name: var.value for var in api.template.containers[0].env}
     assert env["BATON_JOB_WORKER_URL"] == WORKER_URL
@@ -142,16 +187,22 @@ def test_failed_worker_is_faulted_and_unroutable(client, circuit, target):
     client.update_service.assert_not_awaited()
 
 
-def test_teardown_continues_after_error_and_clears_urls(client, circuit, target):
+@pytest.mark.parametrize("failure", ["request", "result"])
+def test_teardown_continues_after_error_and_clears_urls(client, circuit, target, failure):
     provider = GCPProvider()
     asyncio.run(provider.deploy(circuit, target))
     assert provider._service_urls == {"api": API_URL, "job-worker": WORKER_URL}
     deleted = operation()
-    client.delete_service.side_effect = [RuntimeError("delete failed"), deleted]
+    error = RuntimeError("delete failed")
+    failed = operation()
+    failed.result.side_effect = error
+    client.delete_service.side_effect = [error if failure == "request" else failed, deleted]
 
     asyncio.run(provider.teardown(circuit, target))
 
     assert client.delete_service.await_args_list == [call(name=API), call(name=WORKER)]
+    if failure == "result":
+        failed.result.assert_awaited_once_with()
     deleted.result.assert_awaited_once_with()
     assert provider._service_urls == {}
 
