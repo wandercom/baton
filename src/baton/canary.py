@@ -305,11 +305,11 @@ class CanaryController:
 
         targets = routing.targets
         if len(targets) > 2:
-            # Before promotion, the original route may still include idle standbys.
+            # Before promotion, the original route may still include other weighted targets.
             if tuple(targets) != self._original_targets:
                 return
             targets = [t for t in targets if t.name in ("stable", "canary")]
-            if len(targets) != 2 or sum(t.weight for t in targets) != 100:
+            if len(targets) != 2:
                 return
 
         config = RoutingConfig(

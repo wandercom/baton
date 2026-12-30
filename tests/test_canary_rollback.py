@@ -276,14 +276,17 @@ def test_exact_latency_limit_promotes(rollout):
     assert rollout.adapter.routing.targets[1].weight == 25
 
 
-@pytest.mark.parametrize("standby", [False, True])
-def test_rollback_before_first_promotion(rollout, standby):
+@pytest.mark.parametrize(
+    ("extra_name", "extra_weight"), [(None, 0), ("standby", 0), ("other", 0), ("other", 10)]
+)
+def test_rollback_before_first_promotion(rollout, extra_name, extra_weight):
+    host = "127.0.0.1"
     targets = [
-        {"name": "stable", "port": 39500, "weight": 90},
-        {"name": "canary", "port": 39501, "weight": 10},
+        {"name": "stable", "host": host, "port": 39500, "weight": 90 - extra_weight},
+        {"name": "canary", "host": host, "port": 39501, "weight": 10},
     ]
-    if standby:
-        targets.append({"name": "standby", "port": 39502, "weight": 0})
+    if extra_name:
+        targets.append({"name": extra_name, "host": host, "port": 39502, "weight": extra_weight})
     body = json.dumps({"strategy": "canary", "targets": targets}).encode()
     status, _ = rollout.control._handle_set_routing(body)
     assert status == 200
