@@ -385,11 +385,12 @@ class LifecycleManager:
                     f"Service failed interface validation for [{node_name}]: {issues_str}"
                 )
 
-        # Drain old connections
-        await adapter.drain(timeout=10.0)
-
         # Teardown or another swap may have removed the replacement during startup.
         processes = self._process_mgr._processes
+        if self._adapters.get(node_name) is not adapter or processes.get(temp_name) is not info:
+            return
+
+        await adapter.drain(timeout=10.0)
         if self._adapters.get(node_name) is not adapter or processes.get(temp_name) is not info:
             return
 

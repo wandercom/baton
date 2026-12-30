@@ -168,6 +168,47 @@ async def test_swap_during_shutdown(tmp_path, simulated_runtime, capsys, monkeyp
         await manager.down()
 
 
+@pytest.mark.parametrize("overlap", [False, True])
+async def test_swap_forwards_after_validation_retries(tmp_path, simulated_runtime, monkeypatch, overlap):
+    (tmp_path / "api.yaml").write_text("paths: {/: {get: {}}}")
+    node = NodeSpec(name="b", port=17001, contract="api.yaml")
+    save_circuit(CircuitSpec(name="single", nodes=[node]), tmp_path)
+    manager = LifecycleManager(tmp_path)
+    await manager.up(mock=True)
+    attempts = count(1)
+    response = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+
+    async def connect(host, port):
+        attempt = next(attempts)
+        if attempt < 3:
+            raise ConnectionRefusedError
+        if attempt == 3 and overlap:
+            assert await manager.swap("b", "v3", validate=False) is None
+        reader = asyncio.StreamReader()
+        reader.feed_data(response)
+        reader.feed_eof()
+        return reader, Mock(spec=asyncio.StreamWriter)
+
+    monkeypatch.setattr(asyncio, "open_connection", connect)
+    try:
+        assert await manager.swap("b", "v2") is None
+        stored = load_state(tmp_path)
+        assert stored is not None
+        assert stored.adapters["b"].service.command == ("v3" if overlap else "v2")
+        assert stored.adapters["b"].service.pid == manager._process_mgr.get_pid("b")
+        assert stored.live_nodes == ["b"]
+        assert stored.collapse_level == CollapseLevel.FULL_LIVE
+
+        client = asyncio.StreamReader()
+        client.feed_data(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        client.feed_eof()
+        writer = Mock(spec=asyncio.StreamWriter)
+        await manager.adapters["b"]._handle_http_connection(client, writer)
+        writer.write.assert_called_once_with(response)
+    finally:
+        await manager.down()
+
+
 async def test_swap_keeps_egress_mocked(tmp_path, simulated_runtime):
     circuit = CircuitSpec(
         name="payments",
