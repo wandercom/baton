@@ -37,10 +37,35 @@ def test_edge_add_after_unfinished_entry(project, capsys):
 
     status, error = run_edge(capsys, "add", "a", "b")
 
-    assert status != 0
-    assert "Invalid edge 1" in error
+    assert status == 1
+    assert "Invalid edge 1:" in error
     assert "source" in error and "target" in error
     assert project.read_bytes() == before
+
+
+def test_edge_add_after_false_entry(project, capsys):
+    with project.open("ab") as config:
+        config.write(b"edges:\n  - false\n")
+    before = project.read_bytes()
+
+    status, error = run_edge(capsys, "add", "a", "b")
+
+    assert status == 1
+    assert "Invalid edge 1:" in error
+    assert "source" in error and "target" in error
+    assert project.read_bytes() == before
+
+
+def test_edge_add_after_valid_entry(project, capsys):
+    existing = {"source": "b", "target": "a"}
+    project.write_text(yaml.safe_dump(dict(BASE, edges=[existing]), sort_keys=False))
+
+    status, error = run_edge(capsys, "add", "a", "b")
+
+    assert status == 0, error
+    assert yaml.safe_load(project.read_bytes()) == dict(
+        BASE, edges=[existing, {"source": "a", "target": "b"}]
+    )
 
 
 @pytest.mark.parametrize("seed", range(10))
@@ -58,7 +83,7 @@ def test_edge_edit_sequence(seed, project, capsys):
             # Baton writes block sequences with the dash aligned with the key.
             suffix = b"-\n" if edges else b"edges:\n  -\n"
             project.write_bytes(saved + suffix)
-            expected_error = f"Invalid edge {len(edges) + 1}"
+            expected_error = f"Invalid edge {len(edges) + 1}:"
             action = "add"
         elif action == "add" and edge in edges:
             expected_error = f"Edge {source} -> {target} already exists"
@@ -68,7 +93,7 @@ def test_edge_edit_sequence(seed, project, capsys):
         before = project.read_bytes()
         status, error = run_edge(capsys, action, source, target)
         if expected_error:
-            assert status != 0, context
+            assert status == 1, context
             assert expected_error in error, (context, error)
             assert project.read_bytes() == before, context
             if before != saved:
