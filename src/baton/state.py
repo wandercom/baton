@@ -52,8 +52,9 @@ def save_circuit_spec(circuit: CircuitSpec, project_dir: str | Path) -> None:
         with f:
             json.dump(circuit.model_dump(), f, indent=2)
         temp_path.replace(path)
-    finally:
+    except BaseException:
         temp_path.unlink(missing_ok=True)
+        raise
 
 
 def load_circuit_spec(project_dir: str | Path) -> CircuitSpec | None:
