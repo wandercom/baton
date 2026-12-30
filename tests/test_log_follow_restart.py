@@ -114,6 +114,27 @@ def test_zero_history_before_file_creation(tmp_path, monkeypatch):
     assert actual == [[], ["first", "second"], []]
 
 
+def test_follow_limits_only_saved_records_before_file_creation(tmp_path, monkeypatch):
+    filters = {"node": "a", "severity": "error"}
+
+    def writes():
+        ServiceLogCollector(tmp_path).handler("a", "stderr", "first")
+        ServiceLogCollector(tmp_path).handler("a", "stderr", "second")
+        yield
+        yield
+
+    def start_second_follower():
+        # Both followers must be waiting for the same file when the writes begin.
+        with monkeypatch.context() as patch:
+            control = _follow(tmp_path, patch, writes(), last_n=0, **filters)
+        assert control == [[], ["first", "second"], []]
+        yield
+        yield
+
+    actual = _follow(tmp_path, monkeypatch, start_second_follower(), last_n=1, **filters)
+    assert actual == [[], ["first", "second"], []]
+
+
 @pytest.mark.parametrize("seed", range(10))
 def test_follow_matching_appends_once_across_restarts(tmp_path, monkeypatch, seed):
     rng = Random(seed)

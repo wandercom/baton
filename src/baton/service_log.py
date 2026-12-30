@@ -154,13 +154,13 @@ class ServiceLogCollector:
 
         with open(path, "rb") as log_file:
             history: list[bytes] = []
-            while last_n != 0 or log_file.tell() < startup_end:
+            while log_file.tell() < startup_end:
                 offset = log_file.tell()
                 line = log_file.readline()
                 if not line:
                     break
                 # A line completed after startup belongs to the live stream.
-                if not line.endswith(b"\n") or (last_n == 0 and log_file.tell() > startup_end):
+                if not line.endswith(b"\n") or log_file.tell() > startup_end:
                     log_file.seek(offset)
                     break
                 if last_n != 0:
