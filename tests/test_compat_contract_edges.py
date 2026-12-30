@@ -45,6 +45,22 @@ def test_unrelated_dependency_is_ignored(tmp_path: Path):
     assert report.issues == []
 
 
+def test_catalog_mismatch_after_unrelated_dependency(tmp_path: Path):
+    get = _operation("200", {"type": "string"})
+    other = _contract(tmp_path / "other.json", {"/events": {"get": get}})
+    actual = _contract(
+        tmp_path / "catalog.json", {"/items": {"get": _operation("200", {"type": "integer"})}}
+    )
+    expected = _contract(tmp_path / "expected.json", {"/items": {"get": get}})
+
+    report = _compare(tmp_path, actual, expected, DependencySpec(name="events", expected_api=other))
+
+    assert not report.compatible
+    issue, = report.issues
+    assert (issue.severity, issue.path, issue.method) == ("error", "/items", "GET")
+    assert "Type mismatch" in issue.detail
+
+
 def test_path_parameters_are_not_methods(tmp_path: Path):
     get = _operation("200", {"type": "string"})
     parameter = {"name": "filter", "in": "query", "schema": {"type": "string"}}
@@ -57,6 +73,24 @@ def test_path_parameters_are_not_methods(tmp_path: Path):
 
     assert report.compatible
     assert report.issues == []
+
+
+def test_get_mismatch_on_path_with_parameters(tmp_path: Path):
+    get = _operation("200", {"type": "string"})
+    parameter = {"name": "filter", "in": "query", "schema": {"type": "string"}}
+    actual = _contract(
+        tmp_path / "actual.json", {"/items": {"get": _operation("200", {"type": "integer"})}}
+    )
+    expected = _contract(
+        tmp_path / "expected.json", {"/items": {"parameters": [parameter], "get": get}}
+    )
+
+    report = _compare(tmp_path, actual, expected)
+
+    assert not report.compatible
+    issue, = report.issues
+    assert (issue.severity, issue.path, issue.method) == ("error", "/items", "GET")
+    assert "Type mismatch" in issue.detail
 
 
 def test_201_only_schema_mismatch(tmp_path: Path):
@@ -133,10 +167,11 @@ def test_runtime_rejects_method_not_allowed(tmp_path: Path, monkeypatch):
     contract = _contract(
         tmp_path / "service.json", {"/items": {"post": _operation("201", {"type": "string"})}}
     )
-    _fake_connections(monkeypatch, b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+    requests = _fake_connections(monkeypatch, b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
 
     result = asyncio.run(validate_service_runtime("service.invalid", 8000, contract, tmp_path))
 
+    assert requests[0].splitlines()[0] == b"POST /items HTTP/1.1"
     assert result.reachable
     assert result.probed_endpoints == 1
     assert not result.compatible
