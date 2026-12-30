@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import random
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -112,6 +113,40 @@ def test_bridge_history_after_damaged_row(project_dir: Path, prefix: str, limit:
     saved = SignalAggregator.load_history(project_dir, node="bridge", last_n=limit)
     assert saved == ([bridge] if limit == 1 else [])
     assert path.read_text() == history
+
+
+@pytest.mark.parametrize(
+    "prefix", ["", "{\n", pytest.param("9" * 4301 + "\n", id="large-integer")]
+)
+def test_partial_bridge_history_with_older_prefix(project_dir: Path, prefix: str):
+    path = project_dir / ".baton" / SIGNALS_FILE
+    path.parent.mkdir()
+    history = (
+        prefix + '{"node_name":"bridge","direction":"inbound","path":"/loop",'
+        '"timestamp":"2040-01-01T08:00:00Z"}\n'
+        '{"node_name":"yard","direction":"inbound","path":"/loop",'
+        '"timestamp":"2040-01-01T08:01:00Z"}\n'
+    )
+    path.write_text(history)
+
+    saved = SignalAggregator.load_history(project_dir, node="bridge", last_n=2)
+    assert saved == [
+        {
+            "node_name": "bridge",
+            "direction": "inbound",
+            "path": "/loop",
+            "timestamp": "2040-01-01T08:00:00Z",
+        }
+    ]
+    assert path.read_text() == history
+
+
+def test_bridge_history_reports_recent_damage(project_dir: Path):
+    path = project_dir / ".baton" / SIGNALS_FILE
+    path.parent.mkdir()
+    path.write_text('{\n{"node_name":"bridge"}\n')
+    with pytest.raises(json.JSONDecodeError):
+        SignalAggregator.load_history(project_dir, node="bridge", last_n=2)
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4, 5, 6, 8, 9, 10])

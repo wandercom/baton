@@ -193,21 +193,24 @@ class SignalAggregator:
             matches: collections.deque[dict] = collections.deque(
                 maxlen=min(last_n, sys.maxsize)
             )
-            decode_error = None
+            decode_error: ValueError | None = None
+            line_number = error_line = 0
             with open(path) as f:
-                for line in f:
+                for line_number, line in enumerate(f, start=1):
                     line = line.strip()
                     if line:
                         try:
                             record = json.loads(line)
-                        except json.JSONDecodeError as exc:
-                            # Only a full set of newer matches makes this row irrelevant.
+                        except ValueError as exc:
+                            # Search back only as far as the latest damaged row.
+                            error_line = line_number
                             decode_error = exc
                             matches.clear()
                             continue
                         if isinstance(record, dict) and record.get("node_name") == node:
                             matches.append(record)
-            if decode_error is not None and len(matches) < last_n:
+            # Preserve errors within the last N physical lines, as read_jsonl does.
+            if decode_error is not None and line_number - error_line < last_n:
                 raise decode_error
             return list(matches)
 
