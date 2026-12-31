@@ -1315,14 +1315,19 @@ async def _cmd_route_set(args: argparse.Namespace) -> int:
 
     remote = getattr(args, "remote", None)
     if not remote:
-        from baton.lifecycle import LifecycleManager
+        from baton.lifecycle import LifecycleManager, running_manager
 
-        result = await _route_owner(args.dir, "set", args.node, config.model_dump())
-        if result is not None:
-            return result
-        mgr = LifecycleManager(args.dir)
-        await mgr.up(mock=False)
-        mgr.set_routing(args.node, config)
+        mgr = running_manager(args.dir) or LifecycleManager(args.dir)
+        if mgr.adapters.get(args.node) is None:
+            result = await _route_owner(args.dir, "set", args.node, config.model_dump())
+            if result is not None:
+                return result
+            await mgr.up(mock=False)
+        try:
+            mgr.set_routing(args.node, config)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         print(f"Routing config set for '{args.node}' (strategy: {args.strategy})")
         return 0
 
