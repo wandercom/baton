@@ -8,8 +8,10 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass, field
+from itertools import product
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import yaml
 
@@ -60,6 +62,7 @@ def check_compatibility(
         _load_api_paths(base, provider.api_spec) if provider.api_spec else {}
     )
 
+    failures: dict[tuple[str, str, str], _Failure] = {}
     for consumer in consumers:
         for dep in consumer.dependencies:
             if dep.name != provider.name:
@@ -70,10 +73,44 @@ def check_compatibility(
             expected_paths = _load_api_paths(base, dep.expected_api)
             _compare_paths(
                 consumer.name, provider.name,
-                expected_paths, provider_paths, report,
+                expected_paths, provider_paths, failures,
             )
 
+    for (name, path, method), failure in failures.items():
+        detail = failure.mismatch
+        if failure.missing:
+            names = ", ".join(repr(name) for name in sorted(failure.missing))
+            detail = f"Missing required properties: {{{names}}}"
+        report.add(CompatIssue(
+            consumer=name, provider=provider.name,
+            path=path, method=method, severity="error", detail=detail,
+        ))
     return report
+
+
+class _ContractLoader(yaml.SafeLoader):
+    """Keep the original spelling of schema names before YAML coerces scalars."""
+
+    def construct_mapping(self, node, deep=False):
+        self.flatten_mapping(node)
+        for key, value in node.value:
+            if key.value in ("properties", "schemas", "$defs") and isinstance(
+                value, yaml.MappingNode
+            ):
+                self.flatten_mapping(value)
+                names = [name for name, _ in value.value]
+            elif key.value in ("required", "type") and isinstance(
+                value, yaml.SequenceNode
+            ):
+                names = value.value
+            elif key.value == "type" and value.value == "null":
+                names = [value]
+            else:
+                continue
+            for name in names:
+                if isinstance(name, yaml.ScalarNode):
+                    name.tag = "tag:yaml.org,2002:str"
+        return super().construct_mapping(node, deep)
 
 
 def _load_api_paths(
@@ -88,13 +125,12 @@ def _load_api_paths(
         return {}
     with open(full_path) as f:
         if full_path.suffix in (".yaml", ".yml"):
-            spec = yaml.safe_load(f)
+            spec = yaml.load(f, Loader=_ContractLoader)
         else:
             spec = json.load(f)
     if not spec or "paths" not in spec:
         return {}
 
-    components = spec.get("components", {}).get("schemas", {})
     result: dict[str, dict[str, Any]] = {}
     for path_str, methods in spec.get("paths", {}).items():
         result[path_str] = {}
@@ -102,21 +138,22 @@ def _load_api_paths(
             if method.startswith("x-") or method == "parameters":
                 continue
             result[path_str][method.upper()] = _extract_response_schema(
-                operation, components
+                operation, spec
             )
     return result
 
 
-def _extract_response_schema(operation: dict, components: dict) -> Any:
+def _extract_response_schema(operation: dict, spec: dict) -> Any:
     """Extract the success response schema from an operation."""
     responses = operation.get("responses", {})
     success = responses.get("200") or responses.get("201") or {}
     content = success.get("content", {}).get("application/json", {})
-    schema = content.get("schema", {})
-    if "$ref" in schema:
-        ref_name = schema["$ref"].split("/")[-1]
-        schema = components.get(ref_name, {})
-    return schema or None
+    schema = content.get("schema")
+    if isinstance(schema, dict) and schema.keys() == {"$ref"}:
+        ref = schema["$ref"]
+        if isinstance(ref, str) and _resolve(spec, ref) is None:
+            return None
+    return _Schema(spec, (schema,)) if schema is not None else None
 
 
 def _compare_paths(
@@ -124,77 +161,298 @@ def _compare_paths(
     provider: str,
     expected: dict[str, dict[str, Any]],
     actual: dict[str, dict[str, Any]],
-    report: CompatReport,
+    failures: dict[tuple[str, str, str], _Failure],
 ) -> None:
     """Compare expected paths/methods against actual."""
     for path, methods in expected.items():
-        if path not in actual:
-            for method in methods:
-                report.add(CompatIssue(
-                    consumer=consumer, provider=provider,
-                    path=path, method=method, severity="error",
-                    detail=f"Path '{path}' expected by {consumer} but not provided by {provider}",
-                ))
-            continue
         for method, expected_schema in methods.items():
-            if method not in actual[path]:
-                report.add(CompatIssue(
-                    consumer=consumer, provider=provider,
-                    path=path, method=method, severity="error",
-                    detail=f"{method} {path} expected by {consumer} but not provided by {provider}",
+            if path not in actual:
+                failure = _Failure(mismatch=(
+                    f"Path '{path}' expected by {consumer} but not provided by {provider}"
                 ))
+            elif method not in actual[path]:
+                failure = _Failure(mismatch=(
+                    f"{method} {path} expected by {consumer} but not provided by {provider}"
+                ))
+            else:
+                actual_schema = actual[path][method]
+                if expected_schema is None or actual_schema is None:
+                    continue
+                failure = _compare_schemas(expected_schema, actual_schema)
+            if failure:
+                key = (consumer, path, method)
+                failures.setdefault(key, _Failure()).update(failure)
+
+
+@dataclass
+class _Failure:
+    missing: set[str] = field(default_factory=set)
+    mismatch: str = ""
+
+    def __bool__(self) -> bool:
+        return bool(self.missing or self.mismatch)
+
+    def update(self, other: _Failure) -> None:
+        self.missing.update(other.missing)
+        self.mismatch = self.mismatch or other.mismatch
+
+
+@dataclass
+class _Branch:
+    """Conjunctive constraints at one location in one choice of alternatives."""
+
+    parts: tuple[dict, ...] = ()
+    # Each rule constrains names outside its own evaluated property set.
+    restrictions: tuple[tuple[set[str], Any], ...] = ()
+
+    def combine(self, other: _Branch) -> _Branch:
+        return _Branch(self.parts + other.parts, self.restrictions + other.restrictions)
+
+    def properties(self) -> set[str]:
+        return {name for part in self.parts for name in part.get("properties") or {}}
+
+    def types(self) -> set[str] | None:
+        allowed: set[str] | None = None
+        for part in self.parts:
+            kind = part.get("type")
+            if not kind:
                 continue
-            actual_schema = actual[path][method]
-            if expected_schema and actual_schema:
-                _compare_schemas(
-                    consumer, provider, path, method,
-                    expected_schema, actual_schema, report,
-                )
+            kinds = set(kind) if isinstance(kind, list) else {kind}
+            if part.get("nullable") is True:
+                kinds.add("null")
+            if allowed is not None:
+                if "integer" in kinds and "number" in allowed:
+                    allowed.add("integer")
+                if "integer" in allowed and "number" in kinds:
+                    kinds.add("integer")
+                kinds &= allowed
+            allowed = kinds
+        return allowed
+
+
+def _resolve(document: dict, ref: str) -> Any:
+    """Resolve a local JSON pointer without fetching external documents."""
+    if not ref.startswith("#/"):
+        return None
+    target: Any = document
+    for token in unquote(ref[2:]).split("/"):
+        key = token.replace("~1", "/").replace("~0", "~")
+        if isinstance(target, dict):
+            target = target.get(key)
+        elif isinstance(target, list) and key.isdecimal():
+            if len(key) > len(str(len(target))):
+                return None
+            index = int(key)
+            target = target[index] if index < len(target) else None
+        else:
+            return None
+    return target
+
+
+def _expand(document: dict, node: Any, seen: frozenset[int]) -> list[_Branch]:
+    """Distribute allOf and reference siblings over independent oneOf choices."""
+    if node is False:
+        return []
+    if not isinstance(node, dict) or id(node) in seen:
+        return [_Branch()]
+    seen = seen | {id(node)}
+    base = _Branch((node,))
+    if "additionalProperties" in node:
+        base.restrictions = ((base.properties(), node["additionalProperties"]),)
+    branches = [base]
+    members = list(node.get("allOf") or [])
+    if isinstance(node.get("$ref"), str):
+        members.append(_resolve(document, node["$ref"]))
+    for member in members:
+        choices = _expand(document, member, seen)
+        branches = [a.combine(b) for a, b in product(branches, choices)]
+    if node.get("oneOf"):
+        choices = [
+            branch for option in node["oneOf"]
+            for branch in _expand(document, option, seen)
+        ]
+        branches = [a.combine(b) for a, b in product(branches, choices)]
+
+    # Unlike additionalProperties, unevaluatedProperties sees fields evaluated
+    # by successful subschemas, but not fields from an enclosing sibling.
+    if "unevaluatedProperties" in node:
+        for branch in branches:
+            if not branch.restrictions:
+                rule = (branch.properties(), node["unevaluatedProperties"])
+                branch.restrictions = (rule,)
+    return branches
+
+
+@dataclass
+class _Schema:
+    document: dict
+    nodes: tuple[Any, ...]
+
+    def identity(self) -> frozenset[int]:
+        # A bare reference and its target describe the same recursion step.
+        identities = set()
+        for node in self.nodes:
+            visited = set()
+            while isinstance(node, dict) and node.keys() == {"$ref"}:
+                ref = node["$ref"]
+                if not isinstance(ref, str) or ref in visited:
+                    break
+                visited.add(ref)
+                node = _resolve(self.document, ref)
+            identities.add(id(node))
+        return frozenset(identities)
+
+    def branches(self) -> list[_Branch]:
+        groups = [_expand(self.document, node, frozenset()) for node in self.nodes]
+        result = []
+        for parts in product(*groups):
+            branch = _Branch()
+            for part in parts:
+                branch = branch.combine(part)
+            if branch.types() != set():
+                result.append(branch)
+        return result
+
+
+@dataclass
+class _Shape:
+    kind: str | None
+    required: set[str]
+    properties: dict[str, _Schema]
+    items: _Schema | None
+
+
+def _shapes(schema: _Schema) -> list[_Shape]:
+    shapes = []
+    blocked = []
+    for branch in schema.branches():
+        required = {
+            name if isinstance(name, str) else json.dumps(name)
+            for p in branch.parts for name in p.get("required") or []
+        }
+        names = branch.properties()
+        properties = {}
+        possible = True
+        prohibited = any(
+            rule is False and required - evaluated
+            for evaluated, rule in branch.restrictions
+        )
+        for name in names:
+            rules = [
+                rule for evaluated, rule in branch.restrictions if name not in evaluated
+            ]
+            if any(rule is False for rule in rules):
+                continue
+            nodes = tuple(
+                p["properties"][name] for p in branch.parts
+                if name in (p.get("properties") or {})
+            ) + tuple(rule for rule in rules if isinstance(rule, dict))
+            child = _Schema(schema.document, nodes)
+            # Conflicting constraints on a required value rule out the
+            # entire object. An optional conflicting value can be omitted.
+            if not child.branches():
+                if name in required:
+                    possible = False
+                continue
+            properties[name] = child
+        nodes = tuple(p["items"] for p in branch.parts if "items" in p)
+        items = _Schema(schema.document, nodes) if nodes else None
+        kinds = branch.types()
+        for kind in sorted(kinds) if kinds else [None]:
+            if kind in (None, "object") and not possible:
+                continue
+            shape = _Shape(kind, required, properties, items)
+            if kind in (None, "object") and prohibited:
+                blocked.append(shape)
+            else:
+                shapes.append(shape)
+    # A contradictory alternative cannot supply a response. If the only
+    # declaration is closed, still diagnose fields excluded by that closure.
+    return shapes or blocked
+
+
+def _field_path(prefix: str, name: str) -> str:
+    if not name or any(char in name for char in ".[]"):
+        return f"{prefix}[{json.dumps(name, ensure_ascii=False)}]"
+    return f"{prefix}.{name}" if prefix else name
 
 
 def _compare_schemas(
-    consumer: str,
-    provider: str,
-    path: str,
-    method: str,
-    expected: dict,
-    actual: dict,
-    report: CompatReport,
-) -> None:
-    """Structural subtype check: expected fields must exist in actual.
+    expected: _Schema,
+    actual: _Schema,
+    prefix: str = "",
+    seen: frozenset = frozenset(),
+) -> _Failure:
+    """Each provider choice must satisfy a complete consumer alternative."""
+    pair = (expected.identity(), actual.identity())
+    failure = _Failure()
+    if pair in seen:
+        return failure
+    seen = seen | {pair}
+    choices = _shapes(expected)
+    kinds = {k for k in ("object", "array") if any(c.kind == k for c in choices)}
+    for choice in choices:
+        if choice.kind is None:
+            if choice.required or choice.properties:
+                kinds.add("object")
+            if choice.items:
+                kinds.add("array")
+    for offered in _shapes(actual):
+        # An untyped provider still needs to cover object/array requirements.
+        # A null alternative cannot satisfy the object part of a union.
+        if offered.kind is None and kinds:
+            for kind in sorted(kinds):
+                failure.update(_match_shape(choices, offered, kind, prefix, seen))
+        else:
+            failure.update(_match_shape(choices, offered, offered.kind, prefix, seen))
+    return failure
 
-    Provider can return extra fields (structural subtyping).
-    """
-    expected_type = expected.get("type")
-    actual_type = actual.get("type")
 
-    if expected_type and actual_type and expected_type != actual_type:
-        report.add(CompatIssue(
-            consumer=consumer, provider=provider,
-            path=path, method=method, severity="error",
-            detail=f"Type mismatch: expected '{expected_type}', got '{actual_type}'",
-        ))
-        return
-
-    if expected_type == "object":
-        expected_required = set(expected.get("required", []))
-        actual_props = set(actual.get("properties", {}).keys())
-        missing = expected_required - actual_props
-        if missing:
-            report.add(CompatIssue(
-                consumer=consumer, provider=provider,
-                path=path, method=method, severity="error",
-                detail=f"Missing required properties: {missing}",
+def _match_shape(
+    choices: list[_Shape],
+    offered: _Shape,
+    kind: str | None,
+    prefix: str,
+    seen: frozenset,
+) -> _Failure:
+    attempts = []
+    for wanted in choices:
+        if wanted.kind and kind and wanted.kind != kind:
+            continue
+        attempt = _Failure()
+        if kind in (None, "object"):
+            for name in wanted.required - offered.properties.keys():
+                attempt.missing.add(_field_path(prefix, name))
+            common = wanted.properties.keys() & offered.properties.keys()
+            for name in sorted(common):
+                attempt.update(_compare_schemas(
+                    wanted.properties[name], offered.properties[name],
+                    _field_path(prefix, name), seen,
+                ))
+        if kind in (None, "array") and wanted.items and offered.items:
+            attempt.update(_compare_schemas(
+                wanted.items, offered.items, prefix + "[]", seen,
             ))
+        if not attempt:
+            return attempt
+        attempts.append(attempt)
 
-    if expected_type == "array":
-        exp_items = expected.get("items", {})
-        act_items = actual.get("items", {})
-        if exp_items and act_items:
-            _compare_schemas(
-                consumer, provider, path, method,
-                exp_items, act_items, report,
-            )
+    if not attempts:
+        if not choices:
+            return _Failure()
+        return _Failure(mismatch=(
+            f"Type mismatch: expected '{choices[0].kind}', got '{kind}'"
+        ))
+
+    # Prefer applicable alternatives over ones with incompatible child types.
+    applicable = [a for a in attempts if not a.mismatch] or attempts
+    shared = set.intersection(*(a.missing for a in applicable))
+    if shared:
+        return _Failure(missing=shared)
+    failure = _Failure()
+    for attempt in applicable:
+        failure.update(attempt)
+    return failure
 
 
 @dataclass(frozen=True)
