@@ -101,10 +101,13 @@ def _rollout_endpoints(
     if stable is None or canary is None:
         return None
 
-    endpoints = (stable.host, stable.port), (canary.host, canary.port)
-    if any(_unique_target(routing, endpoint) is None for endpoint in endpoints):
+    # Named roles identify the pair even if an extra target shares an address.
+    # Check for aliases on the live route when making a decision.
+    stable_endpoint = (stable.host, stable.port)
+    canary_endpoint = (canary.host, canary.port)
+    if stable_endpoint == canary_endpoint:
         return None
-    return endpoints
+    return stable_endpoint, canary_endpoint
 
 
 class CanaryController:
@@ -266,7 +269,11 @@ class CanaryController:
             logger.error(f"[{self._node_name}] Cannot promote outside the original canary route")
             return
         stable, canary = targets
-        if stable is None:
+        # An unchanged canary-only route is already at 100%. It can finish
+        # without a write, but a missing endpoint from an original pair cannot.
+        if stable is None and (
+            len(routing.targets) != 1 or self._endpoints != (None, (canary.host, canary.port))
+        ):
             logger.error(f"[{self._node_name}] Missing original stable endpoint")
             return
         current = self._get_current_canary_weight()
@@ -290,7 +297,7 @@ class CanaryController:
                 )
             return
 
-        if stable.name != "stable":
+        if stable is None or stable.name != "stable":
             logger.error(f"[{self._node_name}] Missing stable target in routing config")
             return
 

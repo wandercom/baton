@@ -204,6 +204,52 @@ async def test_move_standby_while_waiting(start, label):
         _rolled_back(mgr, controller, label)
 
 
+@pytest.mark.parametrize("standby_port", [39500, 39501, 39502])
+@pytest.mark.parametrize("latency, errors", [(600, 0), (100, 2)])
+@_run_async
+async def test_rollback_after_removing_standby(start, standby_port, latency, errors):
+    standby = RoutingTarget(name="standby", port=standby_port, weight=0)
+    mgr, controller = await start(_route(extra=standby))
+    adapter = mgr.adapters["api"]
+    async with _timers(controller, 2) as tick:
+        before = _draws(adapter)
+        assert before == [(HOST, 39500)] * 90 + [(HOST, 39501)] * 10
+        mgr.set_routing("api", _route())
+        assert _draws(adapter) == before
+        _samples(adapter, [latency] * 20, errors=errors)
+        with patch.object(mgr, "set_routing", wraps=mgr.set_routing) as write:
+            await tick()
+            write.assert_called_once()
+        _rolled_back(mgr, controller, "stable")
+
+
+@_run_async
+async def test_promote_after_removing_shared_targets(start):
+    stable, canary = _route().targets
+    initial = RoutingConfig(
+        strategy=RoutingStrategy.CANARY,
+        targets=[
+            canary,
+            RoutingTarget(name="other", port=39501, weight=10),
+            RoutingTarget(name="standby", port=39500, weight=0),
+            stable.model_copy(update={"weight": 80}),
+        ],
+    )
+    mgr, controller = await start(initial)
+    async with _timers(controller, 2) as tick:
+        mgr.set_routing("api", _route())
+        _samples(mgr.adapters["api"], [500] * 20)
+        with patch.object(mgr, "set_routing", wraps=mgr.set_routing) as write:
+            await tick()
+            write.assert_called_once()
+        _check(mgr, controller, _route(pct=25), [PROMOTE])
+        assert mgr.adapters["api"].target_metrics == {}
+        mgr.set_routing("api", _route("base", 25))
+        _samples(mgr.adapters["api"], [600] * 20)
+        await tick()
+        _rolled_back(mgr, controller, prior=[PROMOTE])
+
+
 @pytest.mark.parametrize("label", ["stable", "base"])
 @_run_async
 async def test_rollback_drops_positive_weight_extra(start, label):
@@ -345,6 +391,31 @@ async def test_canary_only_from_start_keeps_missing_stable_contract(start, caplo
         await tick()
         assert any(record.levelname == "ERROR" for record in caplog.records)
         _check(mgr, controller, route, [FAILURE], "rolled_back")
+
+
+@pytest.mark.parametrize("port", [39501, 39503])
+@_run_async
+async def test_healthy_canary_only_completes_at_original_endpoint(start, port):
+    initial = RoutingConfig(
+        strategy=RoutingStrategy.CANARY,
+        targets=[RoutingTarget(name="canary", port=39501)],
+    )
+    mgr, controller = await start(initial)
+    route = RoutingConfig(
+        strategy=RoutingStrategy.CANARY,
+        targets=[RoutingTarget(name="canary", port=port)],
+    )
+    async with _timers(controller, 2) as tick:
+        mgr.set_routing("api", route)
+        _samples(mgr.adapters["api"], [500] * 20)
+        with patch.object(mgr, "set_routing", wraps=mgr.set_routing) as write:
+            await tick()
+            write.assert_not_called()
+        if port == 39501:
+            _check(mgr, controller, route, [PROMOTE], "promoted")
+        else:
+            assert controller.is_running
+            _check(mgr, controller, route, [])
 
 
 @pytest.mark.parametrize("change", ["canary host", "canary port"])
