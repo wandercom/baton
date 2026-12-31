@@ -31,10 +31,63 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-async def _read_headers(reader: asyncio.StreamReader) -> dict[bytes, bytes]:
+_MAX_HEADER_BYTES = 64 * 1024
+_MAX_BODY_BYTES = 8 * 1024 * 1024
+
+
+class _ResponseReader:
+    """Bound framing overhead and finish buffered frames after a reset."""
+
+    def __init__(self, stream: asyncio.StreamReader):
+        self.stream = stream
+        self.remaining = _MAX_HEADER_BYTES
+        self.reset = False
+
+    def _recover_buffer(self) -> None:
+        # asyncio raises a pending reset before exposing even complete reads.
+        # Failed readuntil/readexactly calls leave their bytes unconsumed.
+        # Replay only those bytes, never treating a reset as a clean close.
+        buffered = asyncio.StreamReader()
+        buffered.feed_data(self.stream._buffer)
+        buffered.feed_eof()
+        self.stream = buffered
+        self.reset = True
+
+    async def line(self) -> bytes:
+        try:
+            line = await self.stream.readuntil(b"\r\n")
+        except ConnectionResetError:
+            self._recover_buffer()
+            line = await self.stream.readuntil(b"\r\n")
+        self.remaining -= len(line)
+        if self.remaining < 0:
+            raise ValueError("HTTP framing too large")
+        return line
+
+    async def readexactly(self, length: int) -> bytes:
+        if length > _MAX_BODY_BYTES:
+            raise ValueError("HTTP body too large")
+        try:
+            return await self.stream.readexactly(length)
+        except ConnectionResetError:
+            self._recover_buffer()
+            return await self.stream.readexactly(length)
+
+    async def read_to_close(self) -> bytes:
+        if self.reset:
+            raise ConnectionResetError
+        body = bytearray()
+        while part := await self.stream.read(65536):
+            if len(body) + len(part) > _MAX_BODY_BYTES:
+                raise ValueError("HTTP body too large")
+            body.extend(part)
+        return bytes(body)
+
+
+async def _read_headers(reader: _ResponseReader) -> dict[bytes, bytes]:
     """Read through the blank line ending the headers or chunk trailers."""
     headers = {}
-    while (line := await reader.readuntil(b"\r\n")) != b"\r\n":
+    while (line := await reader.line()) != b"\r\n":
         name, value = line[:-2].split(b":", 1)
         if not re.fullmatch(rb"[!#$%&'*+.^_\x60|~0-9A-Za-z-]+", name):
             raise ValueError("Invalid HTTP header name")
@@ -47,10 +100,10 @@ async def _read_headers(reader: asyncio.StreamReader) -> dict[bytes, bytes]:
     return headers
 
 
-async def _read_chunked_body(reader: asyncio.StreamReader) -> bytes:
+async def _read_chunked_body(reader: _ResponseReader) -> bytes:
     body = bytearray()
     while True:
-        line = await reader.readuntil(b"\r\n")
+        line = await reader.line()
         size = line[:-2].split(b";", 1)[0].rstrip(b" \t")
         if not re.fullmatch(rb"[0-9a-fA-F]+", size):
             raise ValueError("Invalid HTTP chunk size")
@@ -58,14 +111,17 @@ async def _read_chunked_body(reader: asyncio.StreamReader) -> bytes:
         if length == 0:
             await _read_headers(reader)
             return bytes(body)
+        if len(body) + length > _MAX_BODY_BYTES:
+            raise ValueError("HTTP body too large")
         body.extend(await reader.readexactly(length))
         if await reader.readexactly(2) != b"\r\n":
             raise ValueError("Missing HTTP chunk terminator")
 
 
-async def _read_response(reader: asyncio.StreamReader) -> dict:
+async def _read_response(stream: asyncio.StreamReader) -> dict:
     """Read one successful JSON reply without waiting past its body."""
-    status = await reader.readuntil(b"\r\n")
+    reader = _ResponseReader(stream)
+    status = await reader.line()
     if not re.fullmatch(rb"HTTP/1\.[01] 200 [^\r\n]*\r\n", status):
         raise ValueError("Expected HTTP 200")
     headers = await _read_headers(reader)
@@ -80,7 +136,7 @@ async def _read_response(reader: asyncio.StreamReader) -> dict:
             raise ValueError("Invalid HTTP content length")
         body = await reader.readexactly(int(length))
     else:
-        body = await reader.read()
+        body = await reader.read_to_close()
 
     data = json.loads(body)
     if not isinstance(data, dict):
@@ -305,14 +361,15 @@ class FederationManager:
         for peer in self._config.peers:
             reachable = await self._send_heartbeat(peer, heartbeat_data)
 
+            previous = self._server.peer_states.get(peer.name, PeerState(cluster_name=peer.name))
+            heartbeat = _now_iso() if reachable else previous.last_heartbeat
+            self._server.update_peer(previous.model_copy(update={
+                "reachable": reachable,
+                "last_heartbeat": heartbeat,
+            }))
+
             if reachable:
                 self._consecutive_failures[peer.name] = 0
-                heartbeat = _now_iso()
-                self._server.update_peer(PeerState(
-                    cluster_name=peer.name,
-                    reachable=True,
-                    last_heartbeat=heartbeat,
-                ))
 
                 # Check for restore
                 if peer.name in self._failed_over:
@@ -333,12 +390,6 @@ class FederationManager:
             else:
                 failures = self._consecutive_failures.get(peer.name, 0) + 1
                 self._consecutive_failures[peer.name] = failures
-
-                self._server.update_peer(PeerState(
-                    cluster_name=peer.name,
-                    reachable=False,
-                    last_heartbeat=self._server.peer_states.get(peer.name, PeerState()).last_heartbeat,
-                ))
 
                 if (
                     failures >= self._config.failover_threshold
@@ -388,7 +439,11 @@ class FederationManager:
             reader, writer = await asyncio.open_connection(host, port)
             try:
                 writer.write(headers.encode() + body)
-                await writer.drain()
+                try:
+                    await writer.drain()
+                except ConnectionResetError:
+                    if not isinstance(reader.exception(), ConnectionResetError):
+                        raise
                 return await _read_response(reader)
             finally:
                 writer.close()

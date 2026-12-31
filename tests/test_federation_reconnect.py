@@ -129,12 +129,21 @@ class _Rounds:
         if reply == "timeout":
             raise TimeoutError
         reader = reply if isinstance(reply, asyncio.StreamReader) else _Reader(reply)
-        return reader, _writer()
+        writer = _writer()
+        expected = (
+            b"POST /federation/heartbeat HTTP/1.1"
+            if self.replies[(host, port)] else b"GET /federation/nodes HTTP/1.1"
+        )
+        self.requests.append((writer, expected))
+        return reader, writer
 
     async def step(self, posts, expected, nodes=DEFAULT_STATE):
+        self.requests = []
         self.replies = {(name, 9000): [post, nodes] for name, post in zip(self.names, posts)}
         previous = {name: state.last_heartbeat for name, state in self.manager.peer_states.items()}
         await self.manager._heartbeat_round()
+        for writer, request_line in self.requests:
+            assert writer.write.call_args.args[0].split(b"\r\n", 1)[0] == request_line
         for name, bit in zip(self.names, expected, strict=True):
             state = self.manager.peer_states[name]
             assert state.reachable is (bit == "1"), name
@@ -426,5 +435,50 @@ def test_configured_timeout_cancels_stalled_read(monkeypatch, method):
             state = await rounds.step([OK], "1", reader)
             _check_nodes(state, [])
         assert reader.cancelled
+
+    asyncio.run(check())
+
+
+def test_failed_pull_preserves_last_snapshot(monkeypatch):
+    async def check():
+        rounds = _Rounds(monkeypatch)
+        await rounds.step([OK], "1", await _nodes(["fern"]))
+        for post in (OK, REFUSED, OK):
+            state = await rounds.step([post], "0" if post is REFUSED else "1", REFUSED)
+            _check_nodes(state, ["fern"])
+        state = await rounds.step([OK], "1", await _nodes([]))
+        _check_nodes(state, [])
+
+    asyncio.run(check())
+
+
+def test_buffered_reset(monkeypatch):
+    def reset_reader(data):
+        reader = asyncio.StreamReader()
+        reader.feed_data(data)
+        reader.set_exception(ConnectionResetError())
+        return reader
+
+    async def check():
+        rounds = _Rounds(monkeypatch)
+        header, body = await _nodes(["moss"])
+        state = await rounds.step([reset_reader(CHUNKED)], "1", reset_reader(header + body))
+        _check_nodes(state, ["moss"])
+        await rounds.step([reset_reader(ACK[:-1])], "0")
+        await rounds.step([reset_reader(CLOSE + b'{"ok": true}')], "0")
+
+    asyncio.run(check())
+
+
+def test_reply_limits(monkeypatch):
+    async def check():
+        rounds = _Rounds(monkeypatch)
+        monkeypatch.setattr("baton.federation._MAX_HEADER_BYTES", 256)
+        monkeypatch.setattr("baton.federation._MAX_BODY_BYTES", 12)
+        await rounds.step([OK], "1")
+        await rounds.step([(ACK.replace(b"200 OK", b"200 OK" + b"\r\nX: abc" * 40),)], "0")
+        await rounds.step([(_response('{"ok": true} '),)], "0")
+        await rounds.step([(CHUNKED[:-5] + b"1\r\n \r\n0\r\n\r\n",)], "0")
+        await rounds.step([(CLOSE, b'{"ok": true}', b" ")], "0")
 
     asyncio.run(check())
