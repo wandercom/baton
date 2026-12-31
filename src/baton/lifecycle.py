@@ -6,13 +6,18 @@ Manages the circuit through: init -> up -> [slot/swap] -> down
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import RLock
+from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from baton.adapter import Adapter, BackendTarget
-from baton.adapter_control import AdapterControlServer
-from baton.config import load_circuit, load_circuit_config, save_circuit
+from baton.adapter_control import AdapterControlServer, control_post
+from baton.config import load_circuit_config
 from baton.dora import EventType, record_event
 from baton.process import ProcessManager
 from baton.schemas import (
@@ -23,13 +28,13 @@ from baton.schemas import (
     CollapseLevel,
     EdgePolicy,
     NodeRole,
+    NodeSpec,
     NodeStatus,
     RoutingConfig,
-    SecurityConfig,
     ServiceSlot,
     service_port_for,
 )
-from baton.state import ensure_baton_dir, load_state, save_circuit_spec, save_state
+from baton.state import load_state, save_state, staged_circuit_spec, state_lock
 from baton.tracing import SpanExporter, create_span_exporter
 
 logger = logging.getLogger(__name__)
@@ -73,6 +78,71 @@ def _build_ssl_context(tls_config) -> "ssl.SSLContext | None":
     return None
 
 
+_owners: WeakValueDictionary[tuple[int, int], LifecycleManager] = WeakValueDictionary()
+
+
+def _project_key(project_dir: str | Path) -> tuple[int, int]:
+    # Let the filesystem walk every component (including symlinks and "..").
+    info = Path(project_dir).stat()
+    return info.st_dev, info.st_ino
+
+
+def local_owner(project_dir: str | Path) -> LifecycleManager | None:
+    owner = _owners.get(_project_key(project_dir))
+    if owner and owner.state and owner.state.owner_pid == os.getpid():
+        return owner
+    return None
+
+
+def other_owner_alive(state: CircuitState) -> bool:
+    pid = getattr(state, "owner_pid", 0) or 0
+    if pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+async def request_routing(
+    project_dir: str | Path, state: CircuitState, action: str, *,
+    node: str | None = None, route: RoutingConfig | None = None,
+    config: CircuitConfig | None = None, external: bool = False,
+) -> None:
+    """Submit one command to the recorded generation of the running circuit."""
+    if action == "apply" and config is not None:
+        node = next(iter(state.adapters), None)
+    if not node or node not in state.adapters or node not in state.controls:
+        raise ValueError(f"Node '{node}' not found in running circuit")
+    payload: dict = {
+        "node": node, "owner_id": state.owner_id, "action": action,
+        "project": list(_project_key(project_dir)),
+    }
+    if route is not None:
+        payload["route"] = route.model_dump()
+    if config is not None:
+        payload["circuit"] = config.to_circuit_spec().model_dump()
+        payload["routing"] = {name: rc.model_dump() for name, rc in config.routing.items()}
+
+    owner = None if external else local_owner(project_dir)
+    if owner is not None:
+        if node not in owner._controls:
+            raise ValueError(f"No running control for '{node}'")
+        status, body = owner._controls[node].local_commit(payload)
+    else:
+        endpoint = state.controls[node]
+        status, body = await control_post(
+            endpoint.client_host, endpoint.port, "/routing/commit", payload, endpoint=endpoint,
+        )
+    if status != 200:
+        raise RuntimeError(f"Routing request rejected ({status}): {body}")
+    if json.loads(body) != {"ok": True, "node": node, "owner_id": state.owner_id}:
+        raise ValueError("Invalid routing acknowledgement")
+
+
 class LifecycleManager:
     """Orchestrates the circuit lifecycle."""
 
@@ -80,6 +150,7 @@ class LifecycleManager:
         self.project_dir = Path(project_dir)
         self._adapters: dict[str, Adapter] = {}
         self._controls: dict[str, AdapterControlServer] = {}
+        self._routing_lock = RLock()
         self._process_mgr = ProcessManager()
         self._circuit: CircuitSpec | None = None
         self._state: CircuitState | None = None
@@ -112,50 +183,89 @@ class LifecycleManager:
                   Mock generation is handled by collapse module.
             adapter_host: Host address for adapter servers to bind on.
         """
-        self._circuit = load_circuit(self.project_dir)
-        # Load the full config so control-plane auth (security.control) is applied
-        # in this boot path too (dashboard --serve), not just the apply/provider paths.
-        _up_config = load_circuit_config(self.project_dir)
-        ensure_baton_dir(self.project_dir)
+        config = load_circuit_config(self.project_dir)
+        return await self._boot(config, adapter_host, mock=mock)
 
+    async def _start_node(
+        self, node: NodeSpec, spec: CircuitSpec, config: CircuitConfig, adapter_host: str, ssl_ctx,
+    ) -> None:
+        if adapter_host != "127.0.0.1":
+            node = node.model_copy(update={"host": adapter_host})
+        adapter = Adapter(node, ssl_context=ssl_ctx)
+        self._adapters[node.name] = adapter
+        await adapter.start()
+        adapter.set_policy(_resolve_node_policy(spec, node.name))
+        if self._span_exporter:
+            adapter.set_span_exporter(self._span_exporter)
+        node_tel = config.node_telemetry.get(node.name)
+        if node_tel:
+            adapter.set_telemetry_rules(node_tel.classes)
+
+        control = AdapterControlServer(adapter, security=config.security)
+        self._controls[node.name] = control
+        control.routing_lock = self._routing_lock
+        await control.start()
+
+    async def _boot(
+        self, config: CircuitConfig, adapter_host: str, *, mock: bool = True, apply: bool = False,
+    ) -> CircuitState:
         from baton.service_log import ServiceLogCollector
-        self._log_collector = ServiceLogCollector(self.project_dir)
 
-        import os
-        self._state = CircuitState(
-            circuit_name=self._circuit.name,
-            collapse_level=CollapseLevel.FULL_MOCK if mock else CollapseLevel.FULL_LIVE,
-            owner_pid=os.getpid(),
-            started_at=_now_iso(),
-            updated_at=_now_iso(),
-        )
-
-        for node in self._circuit.nodes:
-            if adapter_host != "127.0.0.1":
-                node = node.model_copy(update={"host": adapter_host})
-            adapter = Adapter(node)
-            await adapter.start()
-            self._adapters[node.name] = adapter
-
-            control = AdapterControlServer(adapter, security=_up_config.security)
-            await control.start()
-            self._controls[node.name] = control
-
-            self._state.adapters[node.name] = AdapterState(
-                node_name=node.name,
-                status=NodeStatus.LISTENING,
+        spec = config.to_circuit_spec()
+        _validate_routes(spec, config.routing)
+        with state_lock(self.project_dir, startup=True):
+            key = _project_key(self.project_dir)
+            previous = load_state(self.project_dir)
+            if local_owner(self.project_dir) or (
+                previous and (previous.adapters or previous.owner_id) and other_owner_alive(previous)
+            ):
+                raise RuntimeError("Circuit already has a running owner")
+            self._circuit = spec
+            self._log_collector = ServiceLogCollector(self.project_dir)
+            self._state = CircuitState(
+                circuit_name=spec.name,
+                collapse_level=CollapseLevel.FULL_MOCK if mock else CollapseLevel.FULL_LIVE,
+                owner_pid=os.getpid(), owner_id=uuid4().hex,
+                started_at=_now_iso(), updated_at=_now_iso(),
             )
+            try:
+                ssl_ctx = _build_ssl_context(config.security.tls) if apply else None
+                if apply:
+                    self._span_exporter = create_span_exporter(
+                        config.observability.sink, config.observability, self.project_dir,
+                    )
+                for node in spec.nodes:
+                    await self._start_node(node, spec, config, adapter_host, ssl_ctx)
+                    self._state.adapters[node.name] = AdapterState(
+                        node_name=node.name, status=NodeStatus.LISTENING,
+                    )
+                    self._state.controls[node.name] = self._controls[node.name].endpoint
 
-        # Warn if no ingress nodes defined
-        if not self._circuit.ingress_nodes:
+                if apply:
+                    await self._start_services(config, ssl_ctx)
+                with self._routing_lock, state_lock(self.project_dir):
+                    self._check_nodes(spec, self._state)
+                    state = self._state.model_copy(deep=True)
+                    changes = _routing_changes(config.routing, state, self._adapters) if apply else {}
+                    self._save_routes(state, changes, spec=spec)
+                    for control in self._controls.values():
+                        control.commit_routing = self._owner_command
+                    _owners[key] = self
+            except BaseException:
+                # Never overwrite a previous snapshot with a half-started circuit.
+                self._state = None
+                await self.down()
+                raise
+
+        if not spec.ingress_nodes:
             logger.warning("No ingress nodes defined. Consider adding --role ingress to entry-point nodes.")
-
-        save_state(self._state, self.project_dir)
-        logger.info(f"Circuit '{self._circuit.name}' is up with {len(self._adapters)} nodes")
+        logger.info(f"Circuit '{spec.name}' is up with {len(self._adapters)} nodes")
         return self._state
 
     async def down(self) -> None:
         """Tear down the circuit: stop all adapters and processes."""
+        for control in self._controls.values():
+            control.commit_routing = None
         # Stop audit sidecar
         if self._audit_sidecar:
             await self._audit_sidecar.stop()
@@ -205,10 +315,25 @@ class LifecycleManager:
             await adapter.stop()
         self._adapters.clear()
 
-        if self._state:
-            self._state.adapters.clear()
-            self._state.updated_at = _now_iso()
-            save_state(self._state, self.project_dir)
+        if self._span_exporter:
+            self._span_exporter.shutdown()
+            self._span_exporter = None
+        self._circuit = None
+        self._taint_registry = self._taint_scanner = self._log_collector = None
+        if self._state and self._state.owner_id:
+            key = _project_key(self.project_dir)
+            if _owners.get(key) is self:
+                del _owners[key]
+            with state_lock(self.project_dir):
+                current = load_state(self.project_dir)
+                if current and current.owner_id != self._state.owner_id:
+                    return
+                self._state.adapters.clear()
+                self._state.controls.clear()
+                self._state.owner_id = ""
+                self._state.owner_pid = 0
+                self._state.updated_at = _now_iso()
+                save_state(self._state, self.project_dir)
 
         logger.info("Circuit is down")
 
@@ -293,23 +418,9 @@ class LifecycleManager:
 
         adapter.set_backend(BackendTarget(host="127.0.0.1", port=service_port))
 
-        if self._state:
-            self._state.adapters[node_name] = AdapterState(
-                node_name=node_name,
-                status=NodeStatus.ACTIVE,
-                adapter_pid=0,
-                service=ServiceSlot(
-                    command=command,
-                    is_mock=False,
-                    pid=info.pid,
-                    started_at=_now_iso(),
-                ),
-            )
-            if node_name not in self._state.live_nodes:
-                self._state.live_nodes.append(node_name)
-            self._state.collapse_level = self._compute_collapse_level()
-            self._state.updated_at = _now_iso()
-            save_state(self._state, self.project_dir)
+        self._save_service(node_name, ServiceSlot(
+            command=command, is_mock=False, pid=info.pid, started_at=_now_iso(),
+        ))
 
         logger.info(f"Slotted service into [{node_name}] (pid={info.pid}, port={service_port})")
         record_event(
@@ -392,19 +503,9 @@ class LifecycleManager:
         if temp_name in self._process_mgr._processes:
             self._process_mgr._processes[node_name] = self._process_mgr._processes.pop(temp_name)
 
-        if self._state:
-            self._state.adapters[node_name] = AdapterState(
-                node_name=node_name,
-                status=NodeStatus.ACTIVE,
-                service=ServiceSlot(
-                    command=command,
-                    is_mock=False,
-                    pid=info.pid,
-                    started_at=_now_iso(),
-                ),
-            )
-            self._state.updated_at = _now_iso()
-            save_state(self._state, self.project_dir)
+        self._save_service(node_name, ServiceSlot(
+            command=command, is_mock=False, pid=info.pid, started_at=_now_iso(),
+        ))
 
         logger.info(f"Swapped service in [{node_name}] (new pid={info.pid})")
         record_event(
@@ -421,16 +522,7 @@ class LifecycleManager:
         await self._process_mgr.stop(node_name)
         adapter.set_backend(BackendTarget())
 
-        if self._state:
-            self._state.adapters[node_name] = AdapterState(
-                node_name=node_name,
-                status=NodeStatus.LISTENING,
-            )
-            if node_name in self._state.live_nodes:
-                self._state.live_nodes.remove(node_name)
-            self._state.collapse_level = self._compute_collapse_level()
-            self._state.updated_at = _now_iso()
-            save_state(self._state, self.project_dir)
+        self._save_service(node_name, ServiceSlot())
 
     async def slot_ab(
         self,
@@ -475,25 +567,9 @@ class LifecycleManager:
 
         from baton.routing import ab_split
         config = ab_split("127.0.0.1", port_a, port_b, pct_a=split[0])
-        adapter.set_routing(config)
-
-        if self._state:
-            self._state.adapters[node_name] = AdapterState(
-                node_name=node_name,
-                status=NodeStatus.ACTIVE,
-                service=ServiceSlot(
-                    command=f"{command_a} | {command_b}",
-                    is_mock=False,
-                    pid=info_a.pid,
-                    started_at=_now_iso(),
-                ),
-                routing_config=config.model_dump(),
-            )
-            if node_name not in self._state.live_nodes:
-                self._state.live_nodes.append(node_name)
-            self._state.collapse_level = self._compute_collapse_level()
-            self._state.updated_at = _now_iso()
-            save_state(self._state, self.project_dir)
+        self._save_service(node_name, ServiceSlot(
+            command=f"{command_a} | {command_b}", is_mock=False, pid=info_a.pid, started_at=_now_iso(),
+        ), route=config)
 
         logger.info(
             f"Slotted A/B into [{node_name}] "
@@ -550,78 +626,151 @@ class LifecycleManager:
 
         from baton.routing import ab_split
         config = ab_split("127.0.0.1", port_a, port_b, pct_a=split[0])
-        adapter.set_routing(config)
-
-        if self._state:
-            self._state.adapters[node_name].routing_config = config.model_dump()
-            self._state.adapters[node_name].status = NodeStatus.ACTIVE
-            self._state.updated_at = _now_iso()
-            save_state(self._state, self.project_dir)
+        self._save_service(node_name, route=config)
 
         logger.info(
             f"Route A/B on [{node_name}] (a=:{port_a}, b={info_b.pid}:{port_b}, split={split})"
         )
 
-    def set_routing(self, node_name: str, config: RoutingConfig) -> None:
-        """Set routing configuration on a node's adapter."""
-        adapter = self._adapters.get(node_name)
-        if adapter is None:
-            raise ValueError(f"Node '{node_name}' not found in running circuit")
-        adapter.set_routing(config)
+    def _save_service(
+        self, name: str, service: ServiceSlot | None = None, *, route: RoutingConfig | None = None,
+    ) -> None:
+        with self._routing_lock, state_lock(self.project_dir):
+            state = self._latest_state()
+            adapter = state.adapters[name]
+            adapter.status = NodeStatus.ACTIVE
+            if service is not None:
+                adapter.service = service
+                if service.is_mock:
+                    adapter.status = NodeStatus.LISTENING
+                    state.live_nodes = [n for n in state.live_nodes if n != name]
+                elif name not in state.live_nodes:
+                    state.live_nodes.append(name)
+                state.collapse_level = self._compute_collapse_level(state)
+            self._save_routes(state, {name: route} if route else {})
 
-        if self._state and node_name in self._state.adapters:
-            self._state.adapters[node_name].routing_config = config.model_dump()
-            self._state.updated_at = _now_iso()
-            save_state(self._state, self.project_dir)
+    def _check_nodes(self, spec: CircuitSpec, state: CircuitState) -> None:
+        names = {node.name for node in spec.nodes}
+        if any(names != entries.keys() for entries in (
+            self._adapters, self._controls, state.adapters, state.controls,
+        )):
+            raise RuntimeError("Incomplete running circuit")
+        for name in names:
+            if self._adapters[name].node.name != name or state.adapters[name].node_name != name:
+                raise RuntimeError(f"Wrong adapter for '{name}'")
+            if self._controls[name].endpoint != state.controls[name]:
+                raise RuntimeError(f"Wrong control endpoint for '{name}'")
+
+    def _latest_state(self) -> CircuitState:
+        """Called under state_lock. Never merge a different owner's snapshot."""
+        state = load_state(self.project_dir)
+        if not self._state or not state or not state.owner_id or state.owner_id != self._state.owner_id:
+            raise RuntimeError("Circuit owner changed or state missing")
+        if any(
+            name not in self._controls or self._controls[name].commit_routing is None
+            for name in state.adapters
+        ):
+            raise RuntimeError("Circuit control is unavailable")
+        return state
+
+    def _publish(self, state: CircuitState) -> None:
+        # Keep references returned by up/apply current, but only after a successful save.
+        if self._state:
+            self._state.circuit_name = state.circuit_name
+            self._state.adapters = state.adapters
+            self._state.controls = state.controls
+            self._state.live_nodes = state.live_nodes
+            self._state.collapse_level = state.collapse_level
+            self._state.updated_at = state.updated_at
+
+    def _save_routes(
+        self, state: CircuitState, changes: dict[str, RoutingConfig | None], *,
+        lock_only: bool = False, spec: CircuitSpec | None = None,
+    ) -> None:
+        """Preflight the entire batch, then persist before publishing to traffic.
+
+        The caller holds both locks. No await or other writer can intervene
+        between validating the adapter guards and invoking their setters.
+        """
+        for name, route in changes.items():
+            adapter = self._adapters.get(name)
+            if adapter is None or name not in state.adapters:
+                raise ValueError(f"Node '{name}' not found in running circuit")
+            if not lock_only and adapter.routing and adapter.routing.locked:
+                raise RuntimeError(f"Routing config for '{name}' is locked")
+            state.adapters[name].routing_config = route.model_dump() if route else None
+
+        state.updated_at = _now_iso()
+        if spec is None:
+            save_state(state, self.project_dir)
+        else:
+            with staged_circuit_spec(spec, self.project_dir):
+                save_state(state, self.project_dir)
+        for name, route in changes.items():
+            adapter = self._adapters[name]
+            if lock_only:
+                adapter._routing = route
+            elif route is None:
+                adapter.clear_routing()
+            else:
+                adapter.set_routing(route)
+        self._publish(state)
+
+    def _change_route(self, name: str, action: str, route: RoutingConfig | None = None) -> None:
+        with self._routing_lock, state_lock(self.project_dir):
+            if not self._circuit or name not in self._adapters:
+                raise ValueError(f"Node '{name}' not found in running circuit")
+            state = self._latest_state()
+            self._check_nodes(self._circuit, state)
+            lock_only = action in ("lock", "unlock")
+            if lock_only:
+                current = self._adapters[name].routing
+                if current is None:
+                    raise ValueError(f"No routing config to {action} on '{name}'")
+                route = current.model_copy(update={"locked": action == "lock"})
+            self._save_routes(state, {name: route}, lock_only=lock_only)
+
+    def set_routing(self, node_name: str, config: RoutingConfig) -> None:
+        self._change_route(node_name, "set", config)
+
+    def clear_routing(self, node_name: str) -> None:
+        self._change_route(node_name, "clear")
 
     def lock_routing(self, node_name: str) -> None:
-        """Lock routing config to prevent changes. Bypasses adapter lock via direct assignment."""
-        adapter = self._adapters.get(node_name)
-        if adapter is None:
-            raise ValueError(f"Node '{node_name}' not found in running circuit")
-
-        current = adapter.routing
-        if current is None:
-            raise ValueError(f"No routing config to lock on '{node_name}'")
-
-        locked = RoutingConfig(
-            strategy=current.strategy,
-            targets=list(current.targets),
-            rules=list(current.rules),
-            default_target=current.default_target,
-            locked=True,
-        )
-        # Direct assignment bypasses the lock check
-        adapter._routing = locked
-
-        if self._state and node_name in self._state.adapters:
-            self._state.adapters[node_name].routing_config = locked.model_dump()
-            self._state.updated_at = _now_iso()
-            save_state(self._state, self.project_dir)
+        self._change_route(node_name, "lock")
 
     def unlock_routing(self, node_name: str) -> None:
-        """Unlock routing config to allow changes."""
-        adapter = self._adapters.get(node_name)
-        if adapter is None:
-            raise ValueError(f"Node '{node_name}' not found in running circuit")
+        self._change_route(node_name, "unlock")
 
-        current = adapter.routing
-        if current is None:
-            raise ValueError(f"No routing config to unlock on '{node_name}'")
+    def _owner_command(self, node: str, data: dict) -> None:
+        if not self._state or not self._circuit or data.get("owner_id") != self._state.owner_id:
+            raise ValueError("Circuit owner changed")
+        if data.get("project") != list(_project_key(self.project_dir)):
+            raise ValueError("Wrong project directory")
+        action = data.get("action")
+        if action == "apply":
+            spec = CircuitSpec.model_validate(data.get("circuit"))
+            if not _same_topology(self._circuit, spec):
+                raise ValueError("Running topology differs. Restart the circuit to change topology.")
+            config = CircuitConfig(**spec.model_dump(), routing=data.get("routing"))
+            _validate_routes(spec, config.routing)
+            self._apply_routes(config)
+        elif action == "set":
+            self.set_routing(node, RoutingConfig.model_validate(data.get("route")))
+        elif action in ("clear", "lock", "unlock"):
+            self._change_route(node, action)
+        else:
+            raise ValueError("Unknown routing command")
 
-        unlocked = RoutingConfig(
-            strategy=current.strategy,
-            targets=list(current.targets),
-            rules=list(current.rules),
-            default_target=current.default_target,
-            locked=False,
-        )
-        adapter._routing = unlocked
-
-        if self._state and node_name in self._state.adapters:
-            self._state.adapters[node_name].routing_config = unlocked.model_dump()
-            self._state.updated_at = _now_iso()
-            save_state(self._state, self.project_dir)
+    def _apply_routes(self, config: CircuitConfig) -> None:
+        with self._routing_lock, state_lock(self.project_dir):
+            state = self._latest_state()
+            self._check_nodes(config.to_circuit_spec(), state)
+            changes = _routing_changes(config.routing, state, self._adapters)
+            if changes:
+                self._save_routes(state, changes)
+            else:
+                self._publish(state)
 
     async def start_canary(
         self,
@@ -678,13 +827,7 @@ class LifecycleManager:
 
         # Set initial canary routing
         config = canary_routing("127.0.0.1", port_stable, port_canary, canary_pct=canary_pct)
-        adapter.set_routing(config)
-
-        if self._state and node_name in self._state.adapters:
-            self._state.adapters[node_name].routing_config = config.model_dump()
-            self._state.adapters[node_name].status = NodeStatus.ACTIVE
-            self._state.updated_at = _now_iso()
-            save_state(self._state, self.project_dir)
+        self._save_service(node_name, route=config)
 
         record_event(
             self.project_dir, EventType.CANARY_START, node_name,
@@ -727,221 +870,126 @@ class LifecycleManager:
         save_state(state, self.project_dir)
         return state
 
-    async def apply(self, config: CircuitConfig, adapter_host: str = "127.0.0.1") -> CircuitState:
-        """Converge running state to match the declarative CircuitConfig.
+    async def _start_services(self, config: CircuitConfig, ssl_ctx) -> None:
+        # Wire taint analysis if enabled
+        if config.taint.enabled:
+            self._setup_taint(config)
 
-        1. No running state -> boot circuit + apply routing
-        2. Same topology, different routing -> update routing in-place
-        3. Topology changed -> incremental add/remove or reboot
-        4. Same config twice -> no-op (idempotent)
-        5. Non-local provider -> delegate to provider
-        """
+        # Initialize Arbiter client if configured
+        if config.arbiter.api_endpoint:
+            from baton.arbiter import ArbiterClient
+            self._arbiter_client = ArbiterClient(config.arbiter.api_endpoint)
+            logger.info(f"Arbiter client configured: {config.arbiter.api_endpoint}")
+
+        # Start certificate manager if auto_rotate is enabled
+        if ssl_ctx and config.security.tls.auto_rotate:
+            self._start_cert_manager(config, ssl_ctx)
+
+        # Start federation if configured
+        if config.federation.enabled:
+            await self._start_federation(config)
+
+        # Start audit sidecar if configured
+        if config.audit_channel.port:
+            from baton.audit_sidecar import AuditSidecar
+            self._audit_sidecar = AuditSidecar(port=config.audit_channel.port)
+            await self._audit_sidecar.start()
+
+        # Start Arbiter span forwarder if configured
+        if config.arbiter.endpoint and config.arbiter.forward_spans:
+            from baton.arbiter_exporter import ArbiterSpanForwarder
+            self._arbiter_forwarder = ArbiterSpanForwarder(config.arbiter.endpoint)
+            self._arbiter_forwarder_task = asyncio.create_task(self._arbiter_forwarder.run())
+
+    async def apply(self, config: CircuitConfig, adapter_host: str = "127.0.0.1") -> CircuitState:
+        """Boot locally, or converge the complete running circuit."""
         if config.deploy.provider != "local":
             return await self._apply_via_provider(config)
 
-        current_state = load_state(self.project_dir)
-        desired_spec = config.to_circuit_spec()
+        desired = config.to_circuit_spec()
+        _validate_routes(desired, config.routing)
+        if self._circuit is None or self._state is None:
+            current = load_state(self.project_dir)
+            if current and (current.adapters or current.owner_id) and (
+                local_owner(self.project_dir) or other_owner_alive(current)
+            ):
+                await request_routing(self.project_dir, current, "apply", config=config)
+                result = load_state(self.project_dir)
+                if not result or result.owner_id != current.owner_id:
+                    raise RuntimeError("Circuit owner changed")
+                return result
+            return await self._boot(config, adapter_host, apply=True)
 
-        actions = _compute_convergence_actions(config, desired_spec, current_state, self._circuit)
+        if _same_topology(self._circuit, desired):
+            self._apply_routes(config)
+            return self._state
 
-        for action_type, data in actions:
-            if action_type == "boot":
-                # Full boot from scratch
-                import os
-                from baton.service_log import ServiceLogCollector
-                self._circuit = desired_spec
-                ensure_baton_dir(self.project_dir)
-                self._log_collector = ServiceLogCollector(
-                    self.project_dir,
-                    taint_scanner=self._taint_scanner,
+        self._check_nodes(self._circuit, self._state)
+        actions = _compute_convergence_actions(config, desired, self._state, self._circuit)
+        reboot = any(action == "reboot" for action, _ in actions)
+        removed = {data["node_name"] for action, data in actions if action == "remove_node"}
+        added = [data["node"] for action, data in actions if action == "add_node"]
+        for name, adapter in self._adapters.items():
+            if adapter.routing and adapter.routing.locked and (
+                reboot or name in removed or config.routing.get(name) != adapter.routing
+            ):
+                raise RuntimeError(f"Routing config for '{name}' is locked")
+        if reboot:
+            await self.down()
+            return await self._boot(config, adapter_host, apply=True)
+
+        # Stage additional listeners without disturbing existing traffic.
+        try:
+            for node in added:
+                await self._start_node(
+                    node, desired, config, adapter_host, _build_ssl_context(config.security.tls),
                 )
-                self._state = CircuitState(
-                    circuit_name=desired_spec.name,
-                    collapse_level=CollapseLevel.FULL_MOCK,
-                    owner_pid=os.getpid(),
-                    started_at=_now_iso(),
-                    updated_at=_now_iso(),
-                )
-                ssl_ctx = _build_ssl_context(config.security.tls)
+            with self._routing_lock, state_lock(self.project_dir):
+                state = self._latest_state()
+                state.circuit_name = desired.name
+                if state.adapters.keys() != self._state.adapters.keys() or state.controls != self._state.controls:
+                    raise RuntimeError("Incomplete saved circuit")
+                for node in added:
+                    state.adapters[node.name] = AdapterState(node_name=node.name, status=NodeStatus.LISTENING)
+                    state.controls[node.name] = self._controls[node.name].endpoint
+                for name in removed:
+                    route = self._adapters[name].routing
+                    if route and route.locked:
+                        raise RuntimeError(f"Routing config for '{name}' is locked")
+                    del state.adapters[name]
+                    del state.controls[name]
+                    state.live_nodes = [n for n in state.live_nodes if n != name]
+                changes = _routing_changes(config.routing, state, self._adapters)
+                self._save_routes(state, changes, spec=desired)
+        except BaseException:
+            for node in added:
+                await self._stop_node(node.name)
+            raise
 
-                # Create span exporter from observability config
-                self._span_exporter = create_span_exporter(
-                    config.observability.sink, config.observability, self.project_dir,
-                )
-
-                for node in desired_spec.nodes:
-                    if adapter_host != "127.0.0.1":
-                        node = node.model_copy(update={"host": adapter_host})
-                    adapter = Adapter(node, ssl_context=ssl_ctx)
-                    await adapter.start()
-                    # Set edge policy
-                    node_policy = _resolve_node_policy(desired_spec, node.name)
-                    if node_policy:
-                        adapter.set_policy(node_policy)
-                    # Wire observability
-                    adapter.set_span_exporter(self._span_exporter)
-                    node_tel = config.node_telemetry.get(node.name)
-                    if node_tel:
-                        adapter.set_telemetry_rules(node_tel.classes)
-                    self._adapters[node.name] = adapter
-
-                    control = AdapterControlServer(adapter, security=config.security)
-                    await control.start()
-                    self._controls[node.name] = control
-
-                    self._state.adapters[node.name] = AdapterState(
-                        node_name=node.name,
-                        status=NodeStatus.LISTENING,
-                    )
-                save_state(self._state, self.project_dir)
-                logger.info(f"Circuit '{desired_spec.name}' booted with {len(self._adapters)} nodes")
-
-                # Wire taint analysis if enabled
-                if config.taint.enabled:
-                    self._setup_taint(config)
-
-                # Initialize Arbiter client if configured
-                if config.arbiter.api_endpoint:
-                    from baton.arbiter import ArbiterClient
-                    self._arbiter_client = ArbiterClient(config.arbiter.api_endpoint)
-                    logger.info(f"Arbiter client configured: {config.arbiter.api_endpoint}")
-
-                # Start certificate manager if auto_rotate is enabled
-                if ssl_ctx and config.security.tls.auto_rotate:
-                    self._start_cert_manager(config, ssl_ctx)
-
-                # Start federation if configured
-                if config.federation.enabled:
-                    await self._start_federation(config)
-
-                # Start audit sidecar if configured
-                if config.audit_channel.port:
-                    from baton.audit_sidecar import AuditSidecar
-                    self._audit_sidecar = AuditSidecar(port=config.audit_channel.port)
-                    await self._audit_sidecar.start()
-
-                # Start Arbiter span forwarder if configured
-                if config.arbiter.endpoint and config.arbiter.forward_spans:
-                    from baton.arbiter_exporter import ArbiterSpanForwarder
-                    self._arbiter_forwarder = ArbiterSpanForwarder(config.arbiter.endpoint)
-                    self._arbiter_forwarder_task = asyncio.create_task(self._arbiter_forwarder.run())
-
-            elif action_type == "reboot":
-                # Topology changed -- tear down and reboot
-                await self.down()
-                return await self.apply(config)
-
-            elif action_type == "add_node":
-                node = data["node"]
-                ssl_ctx = _build_ssl_context(config.security.tls)
-                adapter = Adapter(node, ssl_context=ssl_ctx)
-                await adapter.start()
-                node_policy = _resolve_node_policy(desired_spec, node.name)
-                if node_policy:
-                    adapter.set_policy(node_policy)
-                # Wire observability
-                if self._span_exporter:
-                    adapter.set_span_exporter(self._span_exporter)
-                node_tel = config.node_telemetry.get(node.name)
-                if node_tel:
-                    adapter.set_telemetry_rules(node_tel.classes)
-                self._adapters[node.name] = adapter
-
-                control = AdapterControlServer(adapter, security=config.security)
-                await control.start()
-                self._controls[node.name] = control
-
-                if self._state:
-                    self._state.adapters[node.name] = AdapterState(
-                        node_name=node.name,
-                        status=NodeStatus.LISTENING,
-                    )
-                # Apply routing if config has it
-                if node.name in config.routing:
-                    adapter.set_routing(config.routing[node.name])
-                    if self._state:
-                        self._state.adapters[node.name].routing_config = config.routing[node.name].model_dump()
-
-                logger.info(f"Added node '{node.name}' to circuit")
-
-            elif action_type == "remove_node":
-                node_name = data["node_name"]
-                adapter = self._adapters.get(node_name)
-                if adapter:
-                    await adapter.drain(timeout=5.0)
-                    await adapter.stop()
-                    del self._adapters[node_name]
-                control = self._controls.get(node_name)
-                if control:
-                    await control.stop()
-                    del self._controls[node_name]
-                # Stop any process for this node
-                if self._process_mgr.is_running(node_name):
-                    await self._process_mgr.stop(node_name)
-                if self._state:
-                    self._state.adapters.pop(node_name, None)
-                    if node_name in self._state.live_nodes:
-                        self._state.live_nodes.remove(node_name)
-                logger.info(f"Removed node '{node_name}' from circuit")
-
-            elif action_type == "add_edge":
-                # Recompute policy on target adapter
-                tgt = data["target"]
-                adapter = self._adapters.get(tgt)
-                if adapter:
-                    node_policy = _resolve_node_policy(desired_spec, tgt)
-                    adapter.set_policy(node_policy)
-
-            elif action_type == "remove_edge":
-                # Recompute policy on target adapter
-                tgt = data["target"]
-                adapter = self._adapters.get(tgt)
-                if adapter:
-                    node_policy = _resolve_node_policy(desired_spec, tgt)
-                    adapter.set_policy(node_policy)
-
-            elif action_type == "update_routing":
-                # Same topology, update routing in-place
-                node_name = data["node_name"]
-                routing_config = data["routing_config"]
-                adapter = self._adapters.get(node_name)
-                if adapter:
-                    adapter.set_routing(routing_config)
-                    if self._state and node_name in self._state.adapters:
-                        self._state.adapters[node_name].routing_config = routing_config.model_dump()
-
-            elif action_type == "clear_routing":
-                node_name = data["node_name"]
-                adapter = self._adapters.get(node_name)
-                if adapter:
-                    adapter.clear_routing()
-                    if self._state and node_name in self._state.adapters:
-                        self._state.adapters[node_name].routing_config = None
-
-        # Apply routing from config
-        if actions and actions[0][0] == "boot":
-            for node_name, routing_config in config.routing.items():
-                adapter = self._adapters.get(node_name)
-                if adapter:
-                    adapter.set_routing(routing_config)
-                    if self._state and node_name in self._state.adapters:
-                        self._state.adapters[node_name].routing_config = routing_config.model_dump()
-
-        # Update circuit to desired spec after processing all actions
-        self._circuit = desired_spec
-        save_circuit_spec(desired_spec, self.project_dir)
-
-        if self._state:
-            self._state.updated_at = _now_iso()
-            save_state(self._state, self.project_dir)
-
+        self._circuit = desired
+        for node in desired.nodes:
+            self._controls[node.name].commit_routing = self._owner_command
+            self._adapters[node.name].set_policy(_resolve_node_policy(desired, node.name))
+        for name in removed:
+            await self._stop_node(name)
+        self._check_nodes(desired, self._state)
         return self._state
 
-    def _compute_collapse_level(self) -> CollapseLevel:
-        if not self._state or not self._circuit:
-            return CollapseLevel.FULL_MOCK
-        total = len(self._circuit.nodes)
-        live = len(self._state.live_nodes)
+    async def _stop_node(self, name: str) -> None:
+        control = self._controls.pop(name, None)
+        if control:
+            control.commit_routing = None
+            await control.stop()
+        adapter = self._adapters.pop(name, None)
+        if adapter:
+            await adapter.drain(timeout=5.0)
+            await adapter.stop()
+        if self._process_mgr.is_running(name):
+            await self._process_mgr.stop(name)
+
+    def _compute_collapse_level(self, state: CircuitState) -> CollapseLevel:
+        total = len(state.adapters)
+        live = len(state.live_nodes)
         if live == 0:
             return CollapseLevel.FULL_MOCK
         elif live == total:
@@ -1040,6 +1088,34 @@ class LifecycleManager:
         )
 
 
+def _same_topology(current: CircuitSpec, desired: CircuitSpec) -> bool:
+    return (
+        current.name == desired.name and current.version == desired.version
+        and {n.name: n for n in current.nodes} == {n.name: n for n in desired.nodes}
+        and {(e.source, e.target): e for e in current.edges}
+        == {(e.source, e.target): e for e in desired.edges}
+    )
+
+
+def _validate_routes(spec: CircuitSpec, routes: dict[str, RoutingConfig]) -> None:
+    names = {node.name for node in spec.nodes}
+    for name in routes:
+        if name not in names:
+            raise ValueError(f"Node '{name}' not found in circuit")
+
+
+def _routing_changes(
+    routes: dict[str, RoutingConfig], state: CircuitState, adapters: dict[str, Adapter] | None = None,
+) -> dict[str, RoutingConfig | None]:
+    changes = {}
+    for name, saved in state.adapters.items():
+        desired = routes.get(name)
+        desired_dump = desired.model_dump() if desired else None
+        if saved.routing_config != desired_dump or (adapters is not None and adapters[name].routing != desired):
+            changes[name] = desired
+    return changes
+
+
 def _compute_convergence_actions(
     config: CircuitConfig,
     desired: CircuitSpec,
@@ -1053,7 +1129,7 @@ def _compute_convergence_actions(
     actions: list[tuple[str, dict]] = []
 
     # No running state -> full boot
-    if current_state is None or not current_state.adapters:
+    if current_state is None or (not current_state.adapters and not current_state.owner_id):
         actions.append(("boot", {}))
         return actions
 
@@ -1067,7 +1143,8 @@ def _compute_convergence_actions(
     current_node_names = set(current_nodes_by_name.keys())
     desired_node_names = set(desired_nodes_by_name.keys())
 
-    current_edges = {(e.source, e.target) for e in current_circuit.edges}
+    current_specs = {(e.source, e.target): e for e in current_circuit.edges}
+    current_edges = set(current_specs)
     desired_edges = {(e.source, e.target) for e in desired.edges}
 
     new_nodes = desired_node_names - current_node_names
@@ -1078,7 +1155,7 @@ def _compute_convergence_actions(
     for name in common_nodes:
         cur = current_nodes_by_name[name]
         des = desired_nodes_by_name[name]
-        if (cur.port, str(cur.proxy_mode), str(cur.role)) != (des.port, str(des.proxy_mode), str(des.role)):
+        if cur != des:
             actions.append(("reboot", {}))
             return actions
 
@@ -1097,39 +1174,17 @@ def _compute_convergence_actions(
         actions.append(("add_node", {"node": desired_nodes_by_name[name]}))
 
     # Edge changes
-    added_edges = desired_edges - current_edges
     removed_edge_set = current_edges - desired_edges
     for src, tgt in removed_edge_set:
         actions.append(("remove_edge", {"source": src, "target": tgt}))
-    for src, tgt in added_edges:
-        # Find the edge spec with policy
-        edge_spec = None
-        for e in desired.edges:
-            if e.source == src and e.target == tgt:
-                edge_spec = e
-                break
-        actions.append(("add_edge", {"edge": edge_spec, "source": src, "target": tgt}))
+    for edge in desired.edges:
+        if current_specs.get((edge.source, edge.target)) != edge:
+            actions.append(("add_edge", {"edge": edge, "source": edge.source, "target": edge.target}))
 
-    # Same topology -- check routing changes
-    for node_name, desired_routing in config.routing.items():
-        adapter_state = current_state.adapters.get(node_name)
-        if adapter_state is None:
-            continue
-        current_routing = adapter_state.routing_config
-        desired_dump = desired_routing.model_dump()
-        if current_routing != desired_dump:
-            actions.append(("update_routing", {
-                "node_name": node_name,
-                "routing_config": desired_routing,
-            }))
-
-    # Check for routing that should be cleared
-    current_routed = {
-        name for name, a in current_state.adapters.items()
-        if a.routing_config is not None
-    }
-    desired_routed = set(config.routing.keys())
-    for node_name in current_routed - desired_routed:
-        actions.append(("clear_routing", {"node_name": node_name}))
+    for name, route in _routing_changes(config.routing, current_state).items():
+        if route is None:
+            actions.append(("clear_routing", {"node_name": name}))
+        else:
+            actions.append(("update_routing", {"node_name": name, "routing_config": route}))
 
     return actions

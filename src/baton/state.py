@@ -5,9 +5,11 @@ Manages the .baton/ directory: CircuitState as JSON, PID tracking.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import secrets
+from contextlib import contextmanager
 from pathlib import Path
 
 from baton.schemas import CircuitSpec, CircuitState
@@ -22,6 +24,24 @@ def ensure_baton_dir(project_dir: str | Path) -> Path:
     d = Path(project_dir) / BATON_DIR
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+@contextmanager
+def state_lock(project_dir: str | Path, *, startup: bool = False):
+    """Serialize read-modify-replace across processes, including state file aliases.
+
+    Startup may await listeners, so competing starts must fail without blocking
+    their event loop. State transactions are synchronous and never span awaits.
+    """
+    if not Path(project_dir).is_dir():
+        raise FileNotFoundError(f"No project directory at {project_dir}")
+    path = ensure_baton_dir(project_dir) / STATE_FILE
+    if path.is_symlink():
+        path = path.resolve()
+    lock = path.with_name(".boot" if startup else ".lock")
+    with lock.open("a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX | (fcntl.LOCK_NB if startup else 0))
+        yield
 
 
 def save_state(state: CircuitState, project_dir: str | Path) -> None:
@@ -68,6 +88,24 @@ def save_circuit_spec(circuit: CircuitSpec, project_dir: str | Path) -> None:
         temp_path.replace(path)
     except BaseException:
         temp_path.unlink(missing_ok=True)
+        raise
+
+
+@contextmanager
+def staged_circuit_spec(circuit: CircuitSpec, project_dir: str | Path):
+    """Restore the previous dry-run snapshot if the accompanying state save fails."""
+    previous = load_circuit_spec(project_dir)
+    save_circuit_spec(circuit, project_dir)
+    try:
+        yield
+    except BaseException:
+        if previous is None:
+            path = Path(project_dir) / BATON_DIR / CIRCUIT_FILE
+            if path.is_symlink():
+                path = path.resolve()
+            path.unlink(missing_ok=True)
+        else:
+            save_circuit_spec(previous, project_dir)
         raise
 
 
