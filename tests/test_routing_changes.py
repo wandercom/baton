@@ -211,6 +211,28 @@ def test_local_set_on_running_node(trial):
     trial.step("local", 12)
 
 
+@pytest.mark.parametrize("node, expected_rc, pct", [("", 1, 80), ("n", 0, 12)])
+def test_separate_owner_set_node(trial, node, expected_rc, pct):
+    async def post(host, port, path, payload, **kwargs):
+        assert port == NODE.management_port
+        assert path == "/routing/set"
+        await trial.mgr._owner_route("n", path, payload)
+        return 200, "{}"
+
+    args = [
+        "route", "set", node, "--strategy", "weighted",
+        "--targets", "a:127.0.0.1:8001:12,b:127.0.0.1:8002:88",
+        "--dir", str(trial.directory),
+    ]
+    with patch("baton.lifecycle.running_manager", return_value=None), patch.object(
+        cli, "_owner_alive", return_value=True
+    ), patch.object(cli, "_control_post", post):
+        rc = cli.main(args)
+    trial.live = trial.saved = _split(pct)
+    trial.verify()
+    assert rc == expected_rc
+
+
 def test_reapply_after_live_update(trial):
     trial.step("post", 6)
     trial.step("apply")

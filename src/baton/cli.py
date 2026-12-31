@@ -1254,7 +1254,7 @@ async def _route_owner(
             state = load_state(directory)
             if state is None or not _owner_alive(state):
                 return None
-            name = node or next(iter(state.control_endpoints), "")
+            name = next(iter(state.control_endpoints), "") if operation == "apply" else node
             endpoint = state.control_endpoints.get(name)
             if endpoint is None:
                 raise ValueError(f"No running control endpoint for '{name}'")
