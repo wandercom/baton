@@ -170,6 +170,126 @@ def test_impossible_closed_alternative_cannot_lose_id(tmp_path: Path):
     _assert_report(_read(tmp_path, _spec(actual), c=client), {})
 
 
+@pytest.mark.parametrize("minimum", [0, 1])
+def test_closed_alternative_must_meet_parent_minimum(tmp_path: Path, minimum):
+    actual = {
+        "type": "object",
+        "properties": {"id": {}},
+        "minProperties": minimum,
+        "oneOf": [{"required": ["id"]}, {"additionalProperties": False}],
+    }
+    client = _spec({"type": "object", "required": ["id"]})
+    report = _read(tmp_path, _spec(actual), c=client)
+    _assert_report(report, {} if minimum else {("c", "GET", "/x"): {"id"}})
+
+
+@pytest.mark.parametrize("required", [False, True])
+def test_closed_alternative_must_allow_required_descendant(tmp_path: Path, required):
+    actual = {
+        "type": "object",
+        "properties": {"id": {}, "data": {"type": "object", "required": ["tag"]}},
+        "oneOf": [
+            {"required": ["id"]},
+            {
+                "properties": {"data": {"additionalProperties": False}},
+                "additionalProperties": False,
+            },
+        ],
+    }
+    if required:
+        actual["required"] = ["data"]
+    client = _spec({"type": "object", "required": ["id"]})
+    report = _read(tmp_path, _spec(actual), c=client)
+    _assert_report(report, {} if required else {("c", "GET", "/x"): {"id"}})
+
+
+@pytest.mark.parametrize("alternative", [
+    {"properties": {"tag": {}}, "unevaluatedProperties": False},
+    {"additionalProperties": False, "properties": {"id": {}, "tag": {}}},
+    {"maxProperties": 1},
+    {"maxProperties": 2, "required": ["a", "b", "c"]},
+])
+def test_property_limits_after_combining_alternatives(tmp_path: Path, alternative):
+    actual = {
+        **_object(id={}, tag={}),
+        "allOf": [{"minProperties": 1}, {"minProperties": 2.0}],
+        "oneOf": [{"required": ["id"]}, alternative],
+    }
+    client = _spec({"type": "object", "required": ["id"]})
+    _assert_report(_read(tmp_path, _spec(actual), c=client), {})
+
+
+@pytest.mark.parametrize("alternative", [
+    {"const": {}},
+    {"enum": [{}]},
+    {"additionalProperties": {"allOf": [False]}},
+    {"unevaluatedProperties": {"oneOf": [False]}},
+    {"additionalProperties": ITEM},
+    {"patternProperties": {"^x": False}, "additionalProperties": False},
+    {"patternProperties": {"^id$": {}}, "additionalProperties": False},
+])
+def test_minimum_excludes_alternatives_allowing_only_empty_objects(tmp_path: Path, alternative):
+    actual = {
+        **_object(id={}),
+        "minProperties": 1,
+        "oneOf": [{"required": ["id"]}, alternative],
+    }
+    client = _spec({"type": "object", "required": ["id"]})
+    report = _read(tmp_path, _spec(actual, schemas={"Item": False}), c=client)
+    _assert_report(report, {})
+
+
+@pytest.mark.parametrize("alternative", [
+    {"enum": [{}, {"a": 1, "b": 2}]},
+    {"patternProperties": {"^a$": {}, "^b$": {}}, "additionalProperties": False},
+    {"properties": {"a": {}, "b": {}}, "additionalProperties": False},
+    {"patternProperties": {"^a": {}}, "unevaluatedProperties": False},
+    {"additionalProperties": {}},
+])
+def test_alternative_can_meet_minimum_without_id(tmp_path: Path, alternative):
+    actual = {
+        **_object(id={}),
+        "minProperties": 2,
+        "oneOf": [{"required": ["id"]}, alternative],
+    }
+    client = _spec({"type": "object", "required": ["id"]})
+    _assert_report(_read(tmp_path, _spec(actual), c=client), {("c", "GET", "/x"): {"id"}})
+
+
+@pytest.mark.parametrize("kind", ["object", ["object", "null"], None])
+def test_referenced_descendant_can_have_a_non_object_value(tmp_path: Path, kind):
+    item = {"required": ["tag"]}
+    if kind:
+        item["type"] = kind
+    actual = {
+        "type": "object",
+        "required": ["data"],
+        "properties": {"data": _array(ITEM), "id": {}},
+        "oneOf": [
+            {"required": ["id"]},
+            _closed(data=_array({"additionalProperties": False})),
+        ],
+    }
+    client = _spec({"type": "object", "required": ["id"]})
+    report = _read(tmp_path, _spec(actual, schemas={"Item": item}), c=client)
+    _assert_report(report, {} if kind == "object" else {("c", "GET", "/x"): {"id"}})
+
+
+@pytest.mark.parametrize("array", [False, True])
+@pytest.mark.parametrize("constraint", [
+    {"required": ["id"]},
+    {"minProperties": 1},
+    {"minProperties": 1, "allOf": [_object(id={})]},
+])
+def test_only_closed_declaration_still_reports_missing_field(tmp_path: Path, array, constraint):
+    actual = {**_closed(), **constraint}
+    client = {"type": "object", "required": ["id"]}
+    if array:
+        actual, client = _array(actual), _array(client)
+    report = _read(tmp_path, _spec(actual), c=_spec(client))
+    _assert_report(report, {("c", "GET", "/x"): {"[].id" if array else "id"}})
+
+
 @pytest.mark.parametrize("fields, missing", [
     ({"data": _object()}, {'["data.id"]', "data.id"}),
     ({"data": _object(), "data.id": STRING}, {"data.id"}),

@@ -248,11 +248,47 @@ class _Branch:
     def properties(self) -> set[str]:
         return {name for part in self.parts for name in part.get("properties") or {}}
 
-    def closed(self) -> bool:
-        return any(
-            rule is False and not any(p.get("patternProperties") for p in scope)
-            for scope, rule in self.restrictions
-        ) or any(p.get("maxProperties") == 0 for p in self.parts)
+    def limits(self, unit: str) -> tuple[int, int | None]:
+        """Intersect valid JSON Schema count bounds from all conjuncts."""
+        minimum = 0
+        maximum = None
+        for part in self.parts:
+            for key in ("min", "max"):
+                count = part.get(key + unit)
+                if isinstance(count, float) and count.is_integer():
+                    count = int(count)
+                if type(count) is not int or count < 0:
+                    continue
+                if key == "min":
+                    minimum = max(minimum, count)
+                elif maximum is None or count < maximum:
+                    maximum = count
+        return minimum, maximum
+
+    def finite_names(
+        self, document: _Document, memo: dict[frozenset[int], bool],
+    ) -> set[str] | None:
+        """Find a finite upper bound on names, if any one scope imposes one."""
+        for scope, rule in self.restrictions:
+            if _Schema(document, (rule,)).can_occur(memo):
+                continue
+            names = {name for p in scope for name in p.get("properties") or {}}
+            patterns = (
+                (pattern, child) for p in scope
+                for pattern, child in (p.get("patternProperties") or {}).items()
+            )
+            for pattern, child in patterns:
+                if not _Schema(document, (child,)).can_occur(memo):
+                    continue
+                # A literal anchored at both ends adds just one candidate.
+                # Otherwise leave the number of matching names unbounded.
+                literal = re.fullmatch(r"\^([\w -]*)\$", pattern)
+                if not literal:
+                    break
+                names.add(literal[1])
+            else:
+                return names
+        return None
 
     def rules(self, name: str) -> tuple[Any, ...]:
         rules = []
@@ -425,6 +461,14 @@ class _Schema:
             identities.add(id(node))
         return frozenset(identities)
 
+    def can_occur(self, memo: dict[frozenset[int], bool]) -> bool:
+        """Check descendants without treating a recursive edge as a contradiction."""
+        key = self.identity()
+        if key not in memo:
+            memo[key] = True
+            memo[key] = bool(_shapes(self, memo=memo))
+        return memo[key]
+
     def finite_values(self) -> dict[tuple, Any] | None:
         values = {}
         for branch in self.branches():
@@ -461,12 +505,11 @@ def _covers_object(
     values = other.values()
     if values is not None and (allowed != set() or _literal({}) not in values):
         return False
-    for part in other.parts:
-        if len(required) < part.get("minProperties", 0):
-            return False
-        maximum = part.get("maxProperties")
-        if maximum is not None and (allowed is None or len(allowed) > maximum):
-            return False
+    minimum, maximum = other.limits("Properties")
+    if len(required) < minimum:
+        return False
+    if maximum is not None and (allowed is None or len(allowed) > maximum):
+        return False
     if allowed is None:
         if other.restrictions or any(p.get("patternProperties") for p in other.parts):
             return False
@@ -494,21 +537,22 @@ def _covers_object(
 
 def _exclusive_object(
     branch: _Branch, required: set[str], properties: dict[str, _Schema],
+    allowed: set[str] | None,
 ) -> bool:
     """Remove overlaps, including an option that covers just the empty object."""
-    allowed = set(properties) | required if branch.closed() else None
     for other in branch.excluded:
         if _covers_object(other, required, allowed, properties):
             return False
         # If omitting a field forces a second match, that field is mandatory
         # in every exclusive instance. The converse makes it unavailable.
-        for name in sorted(set(properties) - required):
+        candidates = set(properties) if allowed is None else allowed
+        for name in sorted(candidates - required):
             if allowed is not None and _covers_object(
                 other, required, allowed - {name}, properties,
             ):
                 required.add(name)
             elif _covers_object(other, required | {name}, allowed, properties):
-                properties.pop(name)
+                properties.pop(name, None)
                 if allowed is not None:
                     allowed.remove(name)
     return True
@@ -522,6 +566,7 @@ class _Shape:
     items: _Schema | None
     value: tuple | None
     branch: _Branch
+    allowed: set[str] | None
 
     def offers(self, choices: list[_Shape]) -> Iterator[_Shape]:
         """Different values of a discriminator may select different client branches."""
@@ -548,51 +593,77 @@ class _Shape:
             yield replace(self, properties=self.properties | dict(zip(variants, combo)))
 
     def overlaps(self, wanted: _Shape) -> bool:
-        allowed = self.properties.keys() | self.required if self.branch.closed() else None
         return any(
-            _covers_object(other, self.required, allowed, self.properties)
+            _covers_object(other, self.required, self.allowed, self.properties)
             for other in wanted.branch.excluded
         )
 
 
-def _shapes(schema: _Schema, *, provider: bool = False) -> list[_Shape]:
+def _shapes(
+    schema: _Schema,
+    *,
+    provider: bool = False,
+    memo: dict[frozenset[int], bool] | None = None,
+) -> list[_Shape]:
+    checking_child = memo is not None
+    if memo is None:
+        memo = {}
     shapes = []
     blocked = []
     for branch in schema.branches():
         required = branch.required()
         properties = {}
         possible = True
-        prohibited = False
         names = branch.properties()
-        for name in names | required:
+        minimum, maximum = branch.limits("Properties")
+        allowed = set() if maximum == 0 else branch.finite_names(schema.document, memo)
+        for name in names | required | (allowed or set()):
             nodes = branch.rules(name)
-            if any(node is False for node in nodes):
-                if name in required:
-                    prohibited = True
-                continue
             child = _Schema(schema.document, nodes)
             # Conflicting constraints on a required value rule out the
             # entire object. An optional conflicting value can be omitted.
-            if not child.branches():
+            if not child.can_occur(memo):
+                if allowed is not None:
+                    allowed.discard(name)
                 if name in required:
                     possible = False
                 continue
             if name in names:
                 properties[name] = child
-        if any(p.get("maxProperties") == 0 for p in branch.parts):
+        if maximum == 0:
             properties.clear()
-            possible = not required
-        if branch.excluded and possible and not prohibited:
-            possible = _exclusive_object(branch, required, properties)
+        if branch.excluded and possible:
+            possible = _exclusive_object(branch, required, properties, allowed)
+        # Exclusivity can remove names or make optional names mandatory.
+        # Only a closed object has a finite set of available property names.
+        if maximum is not None and max(minimum, len(required)) > maximum:
+            possible = False
+        if allowed is not None and minimum > len(allowed):
+            possible = False
         nodes = tuple(p["items"] for p in branch.parts if "items" in p)
         items = _Schema(schema.document, nodes) if nodes or provider else None
-        empty_array = any(p.get("maxItems") == 0 for p in branch.parts)
+        min_items, max_items = branch.limits("Items")
+        array_possible = max_items is None or min_items <= max_items
+        if min_items and items and not items.can_occur(memo):
+            array_possible = False
         kinds = branch.types()
         values = branch.values()
         variants: list[tuple[str | None, tuple | None]] = []
         if values is not None:
-            for key in values:
+            for key, literal in values.items():
                 kind = key[0]
+                if kind == "object":
+                    if not required <= literal.keys() or len(literal) < minimum:
+                        continue
+                    if maximum is not None and len(literal) > maximum:
+                        continue
+                    if allowed is not None and not literal.keys() <= allowed:
+                        continue
+                if kind == "array":
+                    if len(literal) < min_items or (
+                        max_items is not None and len(literal) > max_items
+                    ):
+                        continue
                 if kind == "integer" and kinds and "number" in kinds and "integer" not in kinds:
                     kind = "number"
                 variants.append((kind, key))
@@ -601,17 +672,20 @@ def _shapes(schema: _Schema, *, provider: bool = False) -> list[_Shape]:
         else:
             variants.append((None, None))
         for kind, value in variants:
-            if kind in (None, "object") and not possible:
-                continue
+            # Without a type, a child can still be a scalar even when its
+            # object or array constraints are contradictory.
+            check_object = kind == "object" or (kind is None and not checking_child)
             shape = _Shape(
-                kind, required, properties, None if empty_array else items, value, branch,
+                kind, required, properties, None if max_items == 0 else items,
+                value, branch, allowed,
             )
-            if kind in (None, "object") and prohibited:
-                blocked.append(shape)
+            if (check_object and not possible) or (kind == "array" and not array_possible):
+                # Preserve diagnostics for a sole contradictory declaration.
+                # It cannot witness a child value or a oneOf alternative.
+                if not checking_child and not branch.excluded:
+                    blocked.append(shape)
             else:
                 shapes.append(shape)
-    # A contradictory alternative cannot supply a response. If the only
-    # declaration is closed, still diagnose fields excluded by that closure.
     return shapes or blocked
 
 
