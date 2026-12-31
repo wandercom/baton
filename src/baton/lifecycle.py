@@ -6,6 +6,7 @@ Manages the circuit through: init -> up -> [slot/swap] -> down
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -81,6 +82,11 @@ def _build_ssl_context(tls_config) -> "ssl.SSLContext | None":
 _owners: WeakValueDictionary[tuple[int, int], LifecycleManager] = WeakValueDictionary()
 
 
+def _security_digest(config: CircuitConfig) -> str:
+    # Compare settings across processes without sending key paths or token values.
+    return hashlib.sha256(config.security.model_dump_json().encode()).hexdigest()
+
+
 def _project_key(project_dir: str | Path) -> tuple[int, int]:
     # Let the filesystem walk every component (including symlinks and "..").
     info = Path(project_dir).stat()
@@ -125,6 +131,7 @@ async def request_routing(
         payload["route"] = route.model_dump()
     if config is not None:
         payload["circuit"] = config.to_circuit_spec().model_dump()
+        payload["security_digest"] = _security_digest(config)
         payload["routing"] = {name: rc.model_dump() for name, rc in config.routing.items()}
 
     owner = None if external else local_owner(project_dir)
@@ -149,6 +156,8 @@ class LifecycleManager:
     def __init__(self, project_dir: str | Path):
         self.project_dir = Path(project_dir)
         self._adapters: dict[str, Adapter] = {}
+        self._mock_config: CircuitConfig | None = None
+        self._mock_backends: dict[str, BackendTarget] = {}
         self._controls: dict[str, AdapterControlServer] = {}
         self._routing_lock = RLock()
         self._process_mgr = ProcessManager()
@@ -175,24 +184,33 @@ class LifecycleManager:
     def state(self) -> CircuitState | None:
         return self._state
 
+    def prepare_mocks(self, config: CircuitConfig, live_nodes: set[str]) -> None:
+        """Use the mock server's configuration snapshot throughout startup."""
+        from baton.collapse import compute_mock_backends
+
+        self._mock_config = config
+        self._mock_backends = compute_mock_backends(config.to_circuit_spec(), live_nodes=live_nodes)
+
     async def up(self, mock: bool = True, adapter_host: str = "127.0.0.1") -> CircuitState:
         """Boot the circuit: start all adapters.
 
         Args:
-            mock: If True, adapters start with no backend (503).
-                  Mock generation is handled by collapse module.
+            mock: Start in mock mode. Without prepared mocks, adapters return 503.
             adapter_host: Host address for adapter servers to bind on.
         """
-        config = load_circuit_config(self.project_dir)
+        config = self._mock_config or load_circuit_config(self.project_dir)
         return await self._boot(config, adapter_host, mock=mock)
 
     async def _start_node(
         self, node: NodeSpec, spec: CircuitSpec, config: CircuitConfig, adapter_host: str, ssl_ctx,
     ) -> None:
+        tls_hostname = node.host
         if adapter_host != "127.0.0.1":
             node = node.model_copy(update={"host": adapter_host})
         adapter = Adapter(node, ssl_context=ssl_ctx)
         self._adapters[node.name] = adapter
+        if node.name in self._mock_backends:
+            adapter.set_backend(self._mock_backends[node.name])
         await adapter.start()
         adapter.set_policy(_resolve_node_policy(spec, node.name))
         if self._span_exporter:
@@ -201,7 +219,7 @@ class LifecycleManager:
         if node_tel:
             adapter.set_telemetry_rules(node_tel.classes)
 
-        control = AdapterControlServer(adapter, security=config.security)
+        control = AdapterControlServer(adapter, security=config.security, tls_hostname=tls_hostname)
         self._controls[node.name] = control
         control.routing_lock = self._routing_lock
         await control.start()
@@ -226,10 +244,11 @@ class LifecycleManager:
                 circuit_name=spec.name,
                 collapse_level=CollapseLevel.FULL_MOCK if mock else CollapseLevel.FULL_LIVE,
                 owner_pid=os.getpid(), owner_id=uuid4().hex,
+                security_digest=_security_digest(config),
                 started_at=_now_iso(), updated_at=_now_iso(),
             )
             try:
-                ssl_ctx = _build_ssl_context(config.security.tls) if apply else None
+                ssl_ctx = _build_ssl_context(config.security.tls)
                 if apply:
                     self._span_exporter = create_span_exporter(
                         config.observability.sink, config.observability, self.project_dir,
@@ -237,10 +256,14 @@ class LifecycleManager:
                 for node in spec.nodes:
                     await self._start_node(node, spec, config, adapter_host, ssl_ctx)
                     self._state.adapters[node.name] = AdapterState(
-                        node_name=node.name, status=NodeStatus.LISTENING,
+                        node_name=node.name,
+                        status=NodeStatus.ACTIVE if node.name in self._mock_backends else NodeStatus.LISTENING,
                     )
                     self._state.controls[node.name] = self._controls[node.name].endpoint
 
+                if mock and self._mock_config is not None:
+                    self._state.live_nodes = [n.name for n in spec.nodes if n.name not in self._mock_backends]
+                    self._state.collapse_level = self._compute_collapse_level(self._state)
                 if apply:
                     await self._start_services(config, ssl_ctx)
                 with self._routing_lock, state_lock(self.project_dir):
@@ -314,6 +337,8 @@ class LifecycleManager:
             await adapter.drain(timeout=5.0)
             await adapter.stop()
         self._adapters.clear()
+        self._mock_config = None
+        self._mock_backends.clear()
 
         if self._span_exporter:
             self._span_exporter.shutdown()
@@ -649,13 +674,19 @@ class LifecycleManager:
                 state.collapse_level = self._compute_collapse_level(state)
             self._save_routes(state, {name: route} if route else {})
 
-    def _check_nodes(self, spec: CircuitSpec, state: CircuitState) -> None:
+    def _check_nodes(
+        self, spec: CircuitSpec, state: CircuitState, *, removing: set[str] | None = None,
+    ) -> None:
         names = {node.name for node in spec.nodes}
-        if any(names != entries.keys() for entries in (
-            self._adapters, self._controls, state.adapters, state.controls,
-        )):
+        running = names | (removing or set())
+        if (
+            running != self._adapters.keys() or running != self._controls.keys()
+            or names != state.adapters.keys() or names != state.controls.keys()
+        ):
             raise RuntimeError("Incomplete running circuit")
         for name in names:
+            if not self._adapters[name].is_running or not self._controls[name].is_running:
+                raise RuntimeError(f"Listener for '{name}' is not serving")
             if self._adapters[name].node.name != name or state.adapters[name].node_name != name:
                 raise RuntimeError(f"Wrong adapter for '{name}'")
             if self._controls[name].endpoint != state.controls[name]:
@@ -750,8 +781,9 @@ class LifecycleManager:
         action = data.get("action")
         if action == "apply":
             spec = CircuitSpec.model_validate(data.get("circuit"))
-            if not _same_topology(self._circuit, spec):
-                raise ValueError("Running topology differs. Restart the circuit to change topology.")
+            reason = _restart_reason(self._circuit, spec, self._state, data.get("security_digest"))
+            if reason:
+                raise ValueError(reason)
             config = CircuitConfig(**spec.model_dump(), routing=data.get("routing"))
             _validate_routes(spec, config.routing)
             self._apply_routes(config)
@@ -765,12 +797,25 @@ class LifecycleManager:
     def _apply_routes(self, config: CircuitConfig) -> None:
         with self._routing_lock, state_lock(self.project_dir):
             state = self._latest_state()
-            self._check_nodes(config.to_circuit_spec(), state)
+            desired = config.to_circuit_spec()
+            self._check_nodes(desired, state)
             changes = _routing_changes(config.routing, state, self._adapters)
-            if changes:
+            if self._circuit != desired:
+                self._save_routes(state, changes, spec=desired)
+                self._publish_spec(desired)
+            elif changes:
                 self._save_routes(state, changes)
             else:
                 self._publish(state)
+
+    def _publish_spec(self, desired: CircuitSpec) -> None:
+        self._circuit = desired
+        for node in desired.nodes:
+            adapter = self._adapters[node.name]
+            if adapter.node.metadata != node.metadata:
+                # Keep the bound host override and the protocol's view in sync.
+                adapter._node = adapter.node.model_copy(update={"metadata": node.metadata})
+                adapter._protocol_ctx.node = adapter.node
 
     async def start_canary(
         self,
@@ -920,6 +965,8 @@ class LifecycleManager:
                 return result
             return await self._boot(config, adapter_host, apply=True)
 
+        if self._state.security_digest != _security_digest(config):
+            raise ValueError("Security settings changed. Restart the circuit to apply them.")
         if _same_topology(self._circuit, desired):
             self._apply_routes(config)
             return self._state
@@ -959,6 +1006,7 @@ class LifecycleManager:
                     del state.adapters[name]
                     del state.controls[name]
                     state.live_nodes = [n for n in state.live_nodes if n != name]
+                self._check_nodes(desired, state, removing=removed)
                 changes = _routing_changes(config.routing, state, self._adapters)
                 self._save_routes(state, changes, spec=desired)
         except BaseException:
@@ -966,7 +1014,7 @@ class LifecycleManager:
                 await self._stop_node(node.name)
             raise
 
-        self._circuit = desired
+        self._publish_spec(desired)
         for node in desired.nodes:
             self._controls[node.name].commit_routing = self._owner_command
             self._adapters[node.name].set_policy(_resolve_node_policy(desired, node.name))
@@ -1088,10 +1136,25 @@ class LifecycleManager:
         )
 
 
+def _restart_reason(
+    current: CircuitSpec, desired: CircuitSpec, state: CircuitState, security_digest: str | None,
+) -> str:
+    if state.security_digest != security_digest:
+        return "Security settings changed. Restart the circuit to apply them."
+    if not _same_topology(current, desired):
+        return "Running topology differs. Restart the circuit to change topology."
+    return ""
+
+
+def _node_topology(node: NodeSpec) -> dict:
+    return node.model_dump(exclude={"metadata"})
+
+
 def _same_topology(current: CircuitSpec, desired: CircuitSpec) -> bool:
     return (
         current.name == desired.name and current.version == desired.version
-        and {n.name: n for n in current.nodes} == {n.name: n for n in desired.nodes}
+        and {n.name: _node_topology(n) for n in current.nodes}
+        == {n.name: _node_topology(n) for n in desired.nodes}
         and {(e.source, e.target): e for e in current.edges}
         == {(e.source, e.target): e for e in desired.edges}
     )
@@ -1155,9 +1218,11 @@ def _compute_convergence_actions(
     for name in common_nodes:
         cur = current_nodes_by_name[name]
         des = desired_nodes_by_name[name]
-        if cur != des:
+        if _node_topology(cur) != _node_topology(des):
             actions.append(("reboot", {}))
             return actions
+        if cur.metadata != des.metadata:
+            actions.append(("update_metadata", {"node_name": name}))
 
     # Check for port conflicts: new node's port collides with existing
     current_ports = {current_nodes_by_name[n].port for n in common_nodes}

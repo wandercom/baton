@@ -412,6 +412,7 @@ class ControlEndpoint(BaseModel):
     auth: bool = False
     token_env: str = ""
     tls_cert: str = ""
+    tls_hostname: str = ""
 
     @property
     def client_host(self) -> str:
@@ -429,6 +430,7 @@ class CircuitState(BaseModel):
     custodian_pid: int = 0
     owner_pid: int = 0
     owner_id: str = ""
+    security_digest: str = ""
     controls: dict[str, ControlEndpoint] = Field(default_factory=dict)
     started_at: str = ""
     updated_at: str = ""

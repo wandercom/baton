@@ -504,27 +504,21 @@ def _cmd_apply_dispatch(args: argparse.Namespace) -> int:
     return asyncio.run(_cmd_apply(args))
 
 
-async def _start_mocks(args, mgr, state, circuit, live_nodes):
-    from baton.collapse import build_mock_server, compute_mock_backends
+async def _boot_with_mocks(args, mgr, config, live_nodes, *, apply=False, mock=True):
+    """Bind all fallbacks before the manager installs locks or publishes an owner."""
+    from baton.collapse import build_mock_server
 
-    server = None
+    server = build_mock_server(config.to_circuit_spec(), live_nodes=live_nodes, project_dir=args.dir)
     try:
-        server = build_mock_server(circuit, live_nodes=live_nodes, project_dir=args.dir)
-        backends = compute_mock_backends(circuit, live_nodes=live_nodes)
         await server.start(host=args.mock_host)
-        for name, target in backends.items():
-            adapter = mgr.adapters.get(name)
-            if adapter and not (adapter.routing and adapter.routing.locked):
-                adapter.set_backend(target)
-                if state.adapters.get(name):
-                    state.adapters[name].status = NodeStatus.ACTIVE
-        return server
+        mgr.prepare_mocks(config, live_nodes)
+        if apply:
+            state = await mgr.apply(config, adapter_host=args.adapter_host)
+        else:
+            state = await mgr.up(mock=mock, adapter_host=getattr(args, "adapter_host", "127.0.0.1"))
+        return state, server
     except BaseException:
-        try:
-            if server:
-                await server.stop()
-        finally:
-            await mgr.down()
+        await server.stop()
         raise
 
 
@@ -538,17 +532,19 @@ async def _cmd_up(args: argparse.Namespace) -> int:
         save_circuit(circuit, args.dir)
 
     mgr = LifecycleManager(args.dir)
-    state = await mgr.up(mock=args.mock, adapter_host=args.adapter_host)
-
     if args.mock:
-        mock_server = await _start_mocks(args, mgr, state, load_circuit(args.dir), set())
+        config = load_circuit_config(args.dir)
+        circuit_info = config.to_circuit_spec()
+        state, mock_server = await _boot_with_mocks(args, mgr, config, set())
+    else:
+        circuit_info = load_circuit(args.dir)
+        state = await mgr.up(mock=False, adapter_host=args.adapter_host)
 
     print(f"Circuit '{state.circuit_name}' is up ({len(state.adapters)} nodes)")
     for name, a in state.adapters.items():
         print(f"  {name}: {a.status}")
 
     # Show entry points for ingress nodes
-    circuit_info = load_circuit(args.dir)
     if circuit_info.ingress_nodes:
         print("\nEntry points:")
         for n in circuit_info.ingress_nodes:
@@ -629,26 +625,14 @@ async def _cmd_slot(args: argparse.Namespace) -> int:
     if existing is not None and _owner_alive(existing):
         return await _cmd_slot_attach(args, existing)
 
-    from baton.collapse import build_mock_server, compute_mock_backends
     from baton.lifecycle import LifecycleManager
 
     mgr = LifecycleManager(args.dir)
     mock_server = None
     try:
-        state = await mgr.up(mock=False, adapter_host=getattr(args, "adapter_host", "127.0.0.1"))
-
-        # Wire mocks for all nodes except the one being slotted
-        circuit = load_circuit(args.dir)
-        live_nodes: set[str] = {args.node}
-        mock_server = build_mock_server(circuit, live_nodes=live_nodes, project_dir=args.dir)
-        backends = compute_mock_backends(circuit, live_nodes=live_nodes)
-        await mock_server.start(host=args.mock_host)
-        for node_name, target in backends.items():
-            adapter = mgr.adapters.get(node_name)
-            if adapter:
-                adapter.set_backend(target)
-                if state.adapters.get(node_name):
-                    state.adapters[node_name].status = NodeStatus.ACTIVE
+        _, mock_server = await _boot_with_mocks(
+            args, mgr, load_circuit_config(args.dir), {args.node}, mock=False,
+        )
 
         skip = getattr(args, "skip_validate", False)
         force = getattr(args, "force", False)
@@ -768,6 +752,18 @@ async def _post_backend(state: CircuitState, node, host: str, port: int) -> tupl
     return await _control_post(endpoint.client_host, endpoint.port, "/backend", payload)
 
 
+def _slot_circuit(project_dir: str | Path, state: CircuitState) -> CircuitSpec:
+    # Older owners did not publish a topology snapshot.
+    if not state.owner_id:
+        return load_circuit(project_dir)
+    with state_lock(project_dir):
+        current = load_state(project_dir)
+        circuit = load_circuit_spec(project_dir)
+        if not current or current.owner_id != state.owner_id or circuit is None:
+            raise ValueError("Running circuit changed or topology missing")
+        return circuit
+
+
 async def _cmd_slot_attach(args: argparse.Namespace, state) -> int:
     """Attach a live service to a node in a circuit that's already running
     in another process (started via `baton up` or `baton apply`).
@@ -782,7 +778,7 @@ async def _cmd_slot_attach(args: argparse.Namespace, state) -> int:
     from baton.schemas import NodeRole
     from baton.service_log import ServiceLogCollector
 
-    circuit = load_circuit(args.dir)
+    circuit = _slot_circuit(args.dir, state)
     node = next((n for n in circuit.nodes if n.name == args.node), None)
     if node is None:
         print(f"Error: node '{args.node}' not found in circuit", file=sys.stderr)
@@ -957,7 +953,8 @@ async def _cmd_slot_remote(args: argparse.Namespace) -> int:
 
 async def _cmd_unslot(args: argparse.Namespace) -> int:
     """Restore a node to its bounded mock backend port."""
-    circuit = load_circuit(args.dir)
+    existing = None if getattr(args, "remote", None) else load_state(args.dir)
+    circuit = _slot_circuit(args.dir, existing) if existing else load_circuit(args.dir)
     node = next((n for n in circuit.nodes if n.name == args.node), None)
     if node is None:
         print(f"Error: node '{args.node}' not found in circuit", file=sys.stderr)
@@ -981,7 +978,6 @@ async def _cmd_unslot(args: argparse.Namespace) -> int:
         print(f"Unslotted '{node.name}' -> mock on 127.0.0.1:{mock_port} via {remote_host}:{mgmt_port}")
         return 0
 
-    existing = load_state(args.dir)
     if existing is None or not _owner_alive(existing):
         print("Error: no running circuit found; use --remote to target a remote instance", file=sys.stderr)
         return 1
@@ -1009,15 +1005,14 @@ async def _cmd_swap(args: argparse.Namespace) -> int:
 
 
 async def _cmd_collapse(args: argparse.Namespace) -> int:
-    from baton.collapse import build_mock_server, compute_mock_backends
     from baton.lifecycle import LifecycleManager
 
     live = set(args.live.split(",")) if args.live else set()
     live.discard("")
 
     mgr = LifecycleManager(args.dir)
-    state = await mgr.up(mock=True, adapter_host=args.adapter_host)
-    circuit = load_circuit(args.dir)
+    config = load_circuit_config(args.dir)
+    circuit = config.to_circuit_spec()
 
     # Egress nodes cannot be live — strip silently
     egress_names = {n.name for n in circuit.egress_nodes}
@@ -1031,27 +1026,9 @@ async def _cmd_collapse(args: argparse.Namespace) -> int:
     unknown = live - node_names
     if unknown:
         print(f"Error: unknown nodes: {', '.join(unknown)}", file=sys.stderr)
-        await mgr.down()
         return 1
 
-    # Build mock server for non-live nodes
-    mock_server = build_mock_server(circuit, live_nodes=live, project_dir=args.dir)
-    backends = compute_mock_backends(circuit, live_nodes=live)
-
-    await mock_server.start(host=args.mock_host)
-    for node_name, target in backends.items():
-        adapter = mgr.adapters.get(node_name)
-        if adapter:
-            adapter.set_backend(target)
-            if state.adapters.get(node_name):
-                state.adapters[node_name].status = NodeStatus.ACTIVE
-
-    # Update collapse level
-    if live:
-        state.collapse_level = "partial"
-    else:
-        state.collapse_level = "full_mock"
-    state.live_nodes = list(live)
+    state, mock_server = await _boot_with_mocks(args, mgr, config, live)
 
     mocked = node_names - live
     print(f"Circuit '{state.circuit_name}' collapsed ({len(live)} live, {len(mocked)} mocked)")
@@ -1940,7 +1917,9 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 def _cmd_apply_dry_run(args: argparse.Namespace) -> int:
     """Show what baton apply would do without actually doing it."""
-    from baton.lifecycle import _compute_convergence_actions, _validate_routes
+    from baton.lifecycle import (
+        _compute_convergence_actions, _restart_reason, _security_digest, _validate_routes, local_owner,
+    )
 
     project_dir = Path(args.dir)
     config = load_circuit_config(project_dir)
@@ -1952,6 +1931,15 @@ def _cmd_apply_dry_run(args: argparse.Namespace) -> int:
     current_circuit = load_circuit_spec(project_dir)
 
     print("Dry run compares saved state only. Live routing may differ.")
+    if (
+        config.deploy.provider == "local" and current_state and current_circuit
+        and (local_owner(project_dir) or _owner_alive(current_state))
+    ):
+        reason = _restart_reason(current_circuit, desired, current_state, _security_digest(config))
+        if reason:
+            print(f"Manual restart required. {reason}")
+            return 0
+
     actions = _compute_convergence_actions(config, desired, current_state, current_circuit)
 
     if not actions:
@@ -1968,7 +1956,9 @@ def _cmd_apply_dry_run(args: argparse.Namespace) -> int:
                 for name, rc in config.routing.items():
                     print(f"    - routing[{name}]: {rc.strategy}")
         elif action_type == "reboot":
-            print("  REBOOT: Topology changed, will tear down and reboot")
+            print("  REBOOT: Topology changed, restart required")
+        elif action_type == "update_metadata":
+            print(f"  UPDATE METADATA: {data['node_name']}")
         elif action_type == "add_node":
             n = data["node"]
             print(f"  ADD NODE: {n.name} :{n.port} ({n.proxy_mode}, {n.role})")
@@ -2019,25 +2009,19 @@ async def _cmd_apply(args: argparse.Namespace) -> int:
                 return 0
 
         mgr = LifecycleManager(project_dir)
-        state = await mgr.apply(config, adapter_host=args.adapter_host)
-        if config.deploy.provider == "local" and mgr.state is None:
-            # Another owner finished booting between our initial read and apply.
-            print(f"Circuit '{config.name}' applied ({len(state.adapters)} nodes)")
-            return 0
+        mock_server = None
+        if config.deploy.provider == "local" and config.nodes:
+            state, mock_server = await _boot_with_mocks(args, mgr, config, set(), apply=True)
+            if mgr.state is None:
+                # Another owner finished booting between our initial read and apply.
+                await mock_server.stop()
+                print(f"Circuit '{config.name}' applied ({len(state.adapters)} nodes)")
+                return 0
+        else:
+            state = await mgr.apply(config, adapter_host=args.adapter_host)
     except (ValueError, RuntimeError, OSError, EOFError, OverflowError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
-
-    # Wire mock backends for nodes without live services
-    mock_server = None
-    circuit = config.to_circuit_spec()
-    live_nodes = set(state.live_nodes)
-    unmocked = {
-        name for name, a in state.adapters.items()
-        if name not in live_nodes and a.status == NodeStatus.LISTENING
-    }
-    if unmocked:
-        mock_server = await _start_mocks(args, mgr, state, circuit, live_nodes)
 
     print(f"Circuit '{config.name}' applied ({len(state.adapters)} nodes)")
 

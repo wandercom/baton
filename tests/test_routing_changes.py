@@ -9,6 +9,7 @@ import json
 import os
 import random
 import re
+import ssl
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -22,8 +23,8 @@ from baton.adapter import BackendTarget
 from baton.config import CONFIG_FILENAME, load_circuit_config
 from baton.lifecycle import LifecycleManager
 from baton.routing import ab_split
-from baton.schemas import CollapseLevel, NodeStatus, management_port_for
-from baton.state import BATON_DIR, STATE_FILE, load_state
+from baton.schemas import CollapseLevel, NodeStatus, management_port_for, service_port_for
+from baton.state import BATON_DIR, STATE_FILE, load_circuit_spec, load_state
 
 HOST = "127.0.0.1"
 BOUND = "127.0.0.2"
@@ -648,3 +649,219 @@ def test_routing_sequence(manager, capsys, seed):
             None if saved is None else _split(saved, locked),
             None if live is None else _split(live, locked),
         )
+
+
+@pytest.mark.parametrize("security", [
+    {"control": {"auth": True, "token_env": TOKEN_ENV}},
+    {"tls": {"mode": "full", "cert": "demo.pem", "key": "demo.key"}},
+])
+def test_live_apply_rejects_security_edits_before_routing(manager, capsys, security):
+    _up(manager, {"n": 80})
+    before = load_state(manager.project_dir)
+    _write_config(manager, {"n": 12})
+    path = manager.project_dir / CONFIG_FILENAME
+    data = yaml.safe_load(path.read_text())
+    data["security"] = security
+    path.write_text(yaml.safe_dump(data))
+
+    with pytest.raises(ValueError, match="(?i)restart"):
+        asyncio.run(manager.apply(load_circuit_config(manager.project_dir)))
+    assert _run(manager, ["apply", "--dry-run"], separate=True) == 0
+    assert "restart" in capsys.readouterr().out.lower()
+    assert _run(manager, ["apply"], separate=True) != 0
+    assert load_state(manager.project_dir) == before
+    _assert_route(manager, capsys, "n", _split(80), _split(80))
+
+
+@pytest.mark.parametrize("listener", ["data", "control"])
+def test_apply_requires_every_listener(manager, listener):
+    _up(manager, {"n": 80}, two=True)
+    before = load_state(manager.project_dir)
+    stopped = manager.adapters["m"] if listener == "data" else manager._controls["m"]
+    stopped._server.close()
+    assert not stopped.is_running
+    _write_config(manager, {"n": 12}, two=True)
+    assert _run(manager, ["apply"], separate=True) != 0
+    assert manager.adapters["n"].routing == _split(80)
+    assert load_state(manager.project_dir) == before
+
+
+def test_preview_requires_manual_restart_for_running_port_change(manager, capsys):
+    _up(manager, {"n": 80})
+    before = load_state(manager.project_dir)
+    _write_config(manager, {"n": 12}, port=17003)
+    assert _run(manager, ["apply", "--dry-run"], separate=True) == 0
+    plan = capsys.readouterr().out.lower()
+    assert "manual restart" in plan
+    assert "will tear down" not in plan
+    assert _run(manager, ["apply"], separate=True) != 0
+    assert load_state(manager.project_dir) == before
+
+
+@pytest.mark.parametrize("separate", [False, True])
+def test_metadata_keeps_slotted_service_and_bound_adapter(manager, transport, separate):
+    _up(manager, {}, host=BOUND)
+    with (
+        patch.object(manager._process_mgr, "start", AsyncMock(return_value=MagicMock(pid=42))),
+        patch.object(asyncio, "sleep", AsyncMock()),
+    ):
+        asyncio.run(manager.slot("n", "demo-service"))
+    adapter = manager.adapters["n"]
+    backend = adapter.backend
+    starts = transport.starts.copy()
+    before = load_state(manager.project_dir)
+    path = manager.project_dir / CONFIG_FILENAME
+    data = yaml.safe_load(path.read_text())
+    data["nodes"][0]["metadata"] = {"team": "demo"}
+    path.write_text(yaml.safe_dump(data))
+
+    with patch.object(manager._process_mgr, "stop_all", AsyncMock()) as stop:
+        if separate:
+            assert _run(manager, ["apply"], separate=True) == 0
+        else:
+            asyncio.run(manager.apply(load_circuit_config(manager.project_dir)))
+        stop.assert_not_awaited()
+    assert manager.adapters["n"] is adapter
+    assert adapter.node.host == BOUND
+    assert adapter.node.metadata == {"team": "demo"}
+    assert adapter._protocol_ctx.node == adapter.node
+    assert adapter.backend == backend
+    assert transport.starts == starts
+    assert load_circuit_spec(manager.project_dir).nodes[0].metadata == {"team": "demo"}
+    after = load_state(manager.project_dir)
+    assert after.owner_id == before.owner_id
+    assert after.live_nodes == ["n"]
+    assert after.adapters["n"].service == before.adapters["n"].service
+
+
+def test_control_tls_uses_dns_identity_at_bound_ip(manager, transport):
+    _write_config(manager, {})
+    path = manager.project_dir / CONFIG_FILENAME
+    data = yaml.safe_load(path.read_text())
+    data["nodes"][0]["host"] = "node.example.test"
+    cert = manager.project_dir / "demo.pem"
+    key = manager.project_dir / "demo.key"
+    cert.touch()
+    key.touch()
+    data["security"] = {"tls": {"mode": "full", "cert": str(cert), "key": str(key)}}
+    path.write_text(yaml.safe_dump(data))
+
+    with patch.object(ssl.SSLContext, "load_cert_chain"):
+        asyncio.run(manager.up(adapter_host=BOUND))
+    client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    with (
+        patch("ssl.create_default_context", return_value=client) as context,
+        patch.object(asyncio, "open_connection", wraps=transport.connect) as connect,
+    ):
+        assert _run(manager, _set(), separate=True) == 0
+    context.assert_called_once_with(cafile=str(cert))
+    connect.assert_awaited_once_with(
+        BOUND, management_port_for(17001), ssl=client, server_hostname="node.example.test",
+    )
+    assert client.check_hostname
+    assert client.verify_mode == ssl.CERT_REQUIRED
+
+
+async def _serve_until_check(manager, command, check):
+    args = argparse.Namespace(
+        dir=str(manager.project_dir), adapter_host=HOST, mock_host=HOST, mock=True, services=False,
+    )
+    with (
+        patch("baton.lifecycle.LifecycleManager", return_value=manager),
+        patch.object(asyncio.get_running_loop(), "add_signal_handler"),
+        patch.object(asyncio.Event, "wait", AsyncMock(side_effect=check)) as wait,
+    ):
+        result = await command(args)
+        wait.assert_awaited_once()
+        return result
+
+
+@pytest.mark.parametrize("command", [cli._cmd_up, cli._cmd_apply])
+def test_mock_status_survives_route_commit(manager, transport, command):
+    _write_config(manager, {}, two=True)
+
+    async def check():
+        assert load_state(manager.project_dir).adapters["m"].status == NodeStatus.ACTIVE
+        manager.set_routing("n", _split(12))
+        assert manager.state.adapters["m"].status == NodeStatus.ACTIVE
+        assert load_state(manager.project_dir).adapters["m"].status == NodeStatus.ACTIVE
+        assert (HOST, manager.adapters["m"].backend.port) in transport.listeners
+
+    assert asyncio.run(_serve_until_check(manager, command, check)) == 0
+    assert not transport.listeners
+
+
+def test_locked_apply_has_mock_after_unlock_and_clear(manager, transport):
+    _write_config(manager, {"n": 80})
+    path = manager.project_dir / CONFIG_FILENAME
+    data = yaml.safe_load(path.read_text())
+    data["routing"]["n"]["locked"] = True
+    path.write_text(yaml.safe_dump(data))
+
+    async def check():
+        adapter = manager.adapters["n"]
+        assert adapter.routing == _split(80, locked=True)
+        manager.unlock_routing("n")
+        manager.clear_routing("n")
+        target = adapter._select_backend()
+        assert target == BackendTarget(host=HOST, port=service_port_for(17001))
+        assert (target.host, target.port) in transport.listeners
+
+    assert asyncio.run(_serve_until_check(manager, cli._cmd_apply, check)) == 0
+
+
+def test_unslot_uses_running_mock_after_pending_edit(manager, transport):
+    _write_config(manager, {})
+
+    async def check():
+        adapter = manager.adapters["n"]
+        adapter.set_backend(BackendTarget(host=HOST, port=8001))
+        _write_config(manager, {}, port=17003)
+        with _separate_caller() as caller:
+            args = argparse.Namespace(dir=str(manager.project_dir), node="n", remote=None)
+            assert await caller._cmd_unslot(args) == 0
+        target = adapter._select_backend()
+        assert target == BackendTarget(host=HOST, port=service_port_for(17001))
+        assert (target.host, target.port) in transport.listeners
+
+    assert asyncio.run(_serve_until_check(manager, cli._cmd_up, check)) == 0
+
+
+def test_mock_bind_failure_never_publishes_owner(manager, transport):
+    from baton.lifecycle import local_owner
+
+    _write_config(manager, {"n": 80}, two=True)
+    transport.conflict = (HOST, service_port_for(17002))
+    observed = []
+
+    async def bind(handler, host, port, **kwargs):
+        if (host, port) == transport.conflict:
+            observed.append((local_owner(manager.project_dir), load_state(manager.project_dir)))
+        return await transport.start(handler, host, port, **kwargs)
+
+    with patch.object(asyncio, "start_server", bind):
+        assert _run(manager, ["apply"]) != 0
+    assert observed == [(None, None)]
+    assert not transport.listeners
+    assert local_owner(manager.project_dir) is None
+    assert load_state(manager.project_dir) is None
+
+
+def test_up_uses_one_snapshot_across_mock_bind(manager, transport):
+    _write_config(manager, {})
+
+    async def bind(handler, host, port, **kwargs):
+        if port == service_port_for(17001):
+            _write_config(manager, {}, port=17003)
+        return await transport.start(handler, host, port, **kwargs)
+
+    async def check():
+        assert load_circuit_config(manager.project_dir).nodes[0].port == 17003
+        assert load_circuit_spec(manager.project_dir).nodes[0].port == 17001
+        adapter = manager.adapters["n"]
+        assert adapter.node.port == 17001
+        assert adapter.backend.port == service_port_for(17001)
+        assert (HOST, adapter.backend.port) in transport.listeners
+
+    with patch.object(asyncio, "start_server", bind):
+        assert asyncio.run(_serve_until_check(manager, cli._cmd_up, check)) == 0

@@ -11,6 +11,7 @@ import hmac
 import json
 import logging
 import os
+from ipaddress import ip_address
 from pathlib import Path
 from threading import RLock
 from typing import Callable, Protocol
@@ -43,6 +44,8 @@ async def control_post(
         if endpoint.tls_cert:
             import ssl
             options["ssl"] = ssl.create_default_context(cafile=endpoint.tls_cert)
+            if endpoint.tls_hostname:
+                options["server_hostname"] = endpoint.tls_hostname
     body = json.dumps(payload).encode("utf-8")
     req = (
         f"POST {path} HTTP/1.1\r\n"
@@ -118,6 +121,7 @@ class AdapterControlServer:
         adapter: Adapter,
         security: SecurityConfig | None = None,
         authorizer: ControlAuthorizer | None = None,
+        tls_hostname: str = "",
     ):
         self._adapter = adapter
         self._server: asyncio.Server | None = None
@@ -128,6 +132,13 @@ class AdapterControlServer:
         self.commit_routing: Callable[[str, dict], None] | None = None
         self.routing_lock = RLock()
         self._tls_cert = ""
+        # Only DNS names need preserving across address resolution. For numeric
+        # binds, verify the actual connection IP, including any bind override.
+        try:
+            ip_address(tls_hostname or adapter.node.host)
+            self._tls_hostname = ""
+        except ValueError:
+            self._tls_hostname = tls_hostname or adapter.node.host
         if security and security.control.auth:
             self._auth_required = True
             if self._authorizer is None and security.control.token_env:
@@ -158,6 +169,7 @@ class AdapterControlServer:
             host=host, port=port, auth=self._auth_required,
             token_env=auth.token_env if auth and auth.auth else "",
             tls_cert=self._tls_cert,
+            tls_hostname=self._tls_hostname if self._tls_cert else "",
         )
 
     async def start(self) -> None:
