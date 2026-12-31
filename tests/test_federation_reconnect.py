@@ -62,7 +62,12 @@ class _Reader(asyncio.StreamReader):
             part = self.parts.pop(0)
             if part is TimeoutError:
                 raise TimeoutError
+            if callable(part):
+                await part()
+                return
             self.feed_data(part)
+            if not self.parts and self.end == "buffered-reset":
+                self.set_exception(ConnectionResetError())
         elif self.end == "eof":
             self.feed_eof()
         else:
@@ -232,6 +237,65 @@ def test_stop_at_declared_length(rounds, end):
         reader.feed_eof()
 
 
+@pytest.mark.parametrize("chunked", [False, True])
+def test_reset_with_complete_frame_already_buffered(rounds, chunked):
+    run = rounds()
+    run.outage()
+    post = _CHUNKED if chunked else _SUCCESS
+    nodes = run.nodes("moss")
+    if chunked:
+        _, body = _split_body(nodes)
+        nodes = _CHUNK_HEADER + f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n"
+    state = run.step(
+        (_STATUS, post[len(_STATUS):]), success=True, post_end="buffered-reset",
+        nodes=nodes, end="buffered-reset",
+    )
+    _assert_nodes(state, "moss")
+    _assert_nodes(run.pulls[-1], "moss")
+
+
+def test_reset_with_header_terminator_and_body_at_limit(rounds, monkeypatch):
+    run = rounds()
+    headers, body = _split_body(run.nodes("moss"))
+    monkeypatch.setattr("baton.federation._MAX_HEADER_BYTES", len(headers))
+    monkeypatch.setattr("baton.federation._MAX_BODY_BYTES", len(body))
+    nodes = (headers[:-2], headers[-2:] + body)
+    state = run.step(_SUCCESS, success=True, nodes=nodes, end="buffered-reset")
+    _assert_nodes(state, "moss")
+
+
+@pytest.mark.parametrize("reply", [_SUCCESS[:-1], _CHUNKED[:-2], _OK + _CLOSE + _ACK])
+def test_reset_is_not_a_complete_reply(rounds, reply):
+    run = rounds()
+    run.step(reply, post_end="buffered-reset")
+    assert run.gets == []
+
+
+@pytest.mark.parametrize("body", [
+    b'{"error": "unavailable"}',
+    b'{"nodes": {}}',
+    b'{"live_nodes": []}',
+    b'{"nodes": null, "live_nodes": []}',
+    b'{"nodes": [], "live_nodes": null}',
+])
+def test_invalid_snapshot_preserves_cached_nodes(rounds, body):
+    run = rounds()
+    _assert_nodes(run.step(_SUCCESS, success=True), "fern")
+    state = run.step(_SUCCESS, success=True, nodes=_split_body(_response(body)))
+    assert run.pulls[-1] is None
+    _assert_nodes(state, "fern")
+    _assert_nodes(run.step(_SUCCESS, success=True, nodes=run.nodes()))
+
+
+def test_transformed_snapshot_but_not_heartbeat(rounds):
+    run = rounds(endpoint="http://a:9000")
+    status = b"203 Non-Authoritative Information"
+    run.step(_SUCCESS.replace(b"200 OK", status))
+    assert run.gets == []
+    nodes = run.nodes("reed").replace(b"200 OK", status)
+    _assert_nodes(run.step(_SUCCESS, success=True, nodes=_split_body(nodes)), "reed")
+
+
 @pytest.mark.parametrize("reply", [
     _SUCCESS[:-1],
     (_STATUS, _SUCCESS[len(_STATUS):-1]),
@@ -328,6 +392,81 @@ def test_relay_acknowledgment(rounds, encoding, body):
 
 
 @pytest.mark.parametrize("reply", [
+    _response(zlib.compress(_ACK), b"Content-Encoding: , DeFlAtE, ,\r\n"),
+    _CHUNKED.replace(b"chunked", b", ChUnKeD,\t,"),
+    _CHUNKED.replace(b"chunked", b"identity,\r\nTransfer-Encoding: ,chunked"),
+], ids=["content", "transfer", "repeated"])
+def test_empty_coding_elements(rounds, reply):
+    run = rounds()
+    run.outage()
+    _assert_nodes(run.step(_fragments(reply), success=True, post_end="held"), "fern")
+
+
+@pytest.mark.parametrize("reply", [
+    _CHUNKED.replace(b"chunked", b"," * 100 + b"chunked"),
+    _response(_ACK, b"Content-Encoding: identity" + b"," * 100 + b"\r\n"),
+    _CHUNKED.replace(b"chunked", b"chunked, ,gzip"),
+    _response(_ACK, b"Transfer-Encoding: , chunked,\r\n"),
+], ids=["many-transfer", "many-content", "nonfinal-chunked", "ambiguous"])
+def test_invalid_coding_lists(rounds, reply):
+    run = rounds()
+    run.step(reply)
+    assert run.gets == []
+
+
+@pytest.mark.parametrize("reply", [
+    _response(_ACK, b"X-Test: padding\r\n" * 20),
+    b"HTTP/1.1 103 Early Hints\r\n\r\n" * 10 + _SUCCESS,
+    _CHUNKED[:-2] + b"X-Trailer: padding\r\n" * 20 + b"\r\n",
+], ids=["headers", "informational", "trailers"])
+def test_aggregate_header_limit(rounds, monkeypatch, reply):
+    monkeypatch.setattr("baton.federation._MAX_HEADER_BYTES", 256)
+    run = rounds()
+    run.step(reply)
+    assert run.gets == []
+
+
+_PADDED = _ACK + b" " * 245
+
+
+@pytest.mark.parametrize("reply", [
+    _response(_PADDED),
+    _OK + _CLOSE + _PADDED,
+    _CHUNK_HEADER + b"c\r\n" + _ACK + b"\r\nf5\r\n" + b" " * 245 + b"\r\n0\r\n\r\n",
+    _response(zlib.compress(_PADDED), b"Content-Encoding: deflate\r\n"),
+    _response(gzip.compress(_PADDED, mtime=0), b"Content-Encoding: gzip\r\n"),
+], ids=["length", "close", "chunks", "deflate", "gzip"])
+def test_wire_and_decoded_body_limits(rounds, monkeypatch, reply):
+    monkeypatch.setattr("baton.federation._MAX_BODY_BYTES", 256)
+    run = rounds()
+    run.step(reply)
+    assert run.gets == []
+    run.step(_response(_PADDED[:-1]), success=True, post_end="held")
+
+
+def test_oversized_decoded_snapshot_preserves_cache(rounds, monkeypatch):
+    run = rounds()
+    _assert_nodes(run.step(_SUCCESS, success=True), "fern")
+    monkeypatch.setattr("baton.federation._MAX_BODY_BYTES", 256)
+    _, body = _split_body(run.nodes("reed"))
+    encoded = gzip.compress(body.ljust(257), mtime=0)
+    assert len(encoded) < 256
+    nodes = _response(encoded, b"Content-Encoding: gzip\r\n")
+    _assert_nodes(run.step(_SUCCESS, success=True, nodes=nodes), "fern")
+    assert run.pulls[-1] is None
+
+
+@pytest.mark.parametrize("headers", [
+    _OK + b"Content-Length: 999999999999\r\n" + _CLOSE,
+    _CHUNK_HEADER + b"FFFFFFFFFF\r\n",
+])
+def test_oversized_length_rejected_before_reading_body(rounds, headers):
+    run = rounds()
+    run.step(headers, post_end="held")
+    assert run.gets == []
+
+
+@pytest.mark.parametrize("reply", [
     pytest.param(_SUCCESS.replace(b"200 OK", b"503 retry in 200"), id="reason"),
     pytest.param(_SUCCESS.replace(b"200 OK", b"2000 OK"), id="status"),
     pytest.param(_SUCCESS.replace(_STATUS, b"OTHER "), id="protocol"),
@@ -396,3 +535,40 @@ def test_timeout_after_success_preserves_last_heartbeat(rounds):
         call.args[0] == loop.time() + run.config.heartbeat_timeout_s
         for call in loop.call_at.call_args_list
     )
+
+
+@pytest.mark.parametrize("during_get", [False, True])
+def test_deadline_cancels_stalled_read_and_closes_writer(rounds, monkeypatch, during_get):
+    run = rounds()
+    loop = run.runner.get_loop()
+    deadlines = []
+    cancelled = []
+
+    def schedule(when, callback, *args, **kwargs):
+        handle = Mock()
+        deadlines.append((when, callback, args, handle))
+        return handle
+
+    async def stall():
+        for when, callback, args, handle in deadlines:
+            if when == loop.time() + run.config.heartbeat_timeout_s and not handle.cancel.called:
+                loop.call_soon(callback, *args)
+        # Bound the test even if the deadline was cancelled after connecting.
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+        raise AssertionError("read was not cancelled")
+
+    monkeypatch.setattr(loop, "call_at", schedule)
+    if during_get:
+        state = run.step(_SUCCESS, success=True, nodes=(run.default[:-1], stall))
+        assert run.pulls == [None]
+        _assert_nodes(state)
+    else:
+        run.step((_SUCCESS[:-1], stall))
+        assert run.gets == []
+    assert cancelled == [True]
+    for _, writer, _ in run.streams:
+        writer.close.assert_called_once_with()

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import io
 import json
 import logging
 import re
@@ -32,6 +33,8 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_MAX_HEADER_BYTES = 64 * 1024
+_MAX_BODY_BYTES = 8 * 1024 * 1024
 _TOKEN = rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
 _QUOTED = rb'"(?:[\t !#-\[\]-~\x80-\xff]|\\[\t -~\x80-\xff])*"'
 _CHUNK_LINE = re.compile(
@@ -40,10 +43,62 @@ _CHUNK_LINE = re.compile(
 )
 
 
-async def _read_headers(reader: asyncio.StreamReader) -> dict[bytes, list[bytes]]:
+class _ResponseReader:
+    """Account for headers and wire bytes across a single peer response."""
+
+    def __init__(self, reader: asyncio.StreamReader):
+        self.reader = reader
+        self.header_left = _MAX_HEADER_BYTES
+        self.body_left = _MAX_BODY_BYTES
+        self.reset = False
+
+    def _framed_stream(self) -> asyncio.StreamReader:
+        if isinstance(self.reader.exception(), ConnectionResetError):
+            # StreamReader raises a stored reset before checking for buffered
+            # bytes. Only replay the unread tail, with EOF to prevent waiting
+            # for missing bytes. A reset cannot delimit a close-framed body.
+            tail = self.reader._buffer
+            if len(tail) > self.header_left + self.body_left:
+                raise ValueError("Response too large")
+            self.reader = asyncio.StreamReader()
+            self.reader.feed_data(tail)
+            self.reader.feed_eof()
+            self.reset = True
+        return self.reader
+
+    async def line(self, *, chunk: bool = False) -> bytes:
+        line = await self._framed_stream().readuntil(b"\r\n")
+        if chunk:
+            self.body_left -= len(line)
+        else:
+            self.header_left -= len(line)
+        if self.header_left < 0 or self.body_left < 0:
+            raise ValueError("Response too large")
+        return line
+
+    async def exact(self, size: int) -> bytes:
+        if size > self.body_left:
+            raise ValueError("Response body too large")
+        data = await self._framed_stream().readexactly(size)
+        self.body_left -= size
+        return data
+
+    async def until_close(self) -> bytes:
+        if self.reset:
+            raise ConnectionResetError
+        body = bytearray()
+        while part := await self.reader.read(min(65536, self.body_left + 1)):
+            if len(part) > self.body_left:
+                raise ValueError("Response body too large")
+            self.body_left -= len(part)
+            body.extend(part)
+        return bytes(body)
+
+
+async def _read_headers(reader: _ResponseReader) -> dict[bytes, list[bytes]]:
     headers: dict[bytes, list[bytes]] = {}
     while True:
-        line = await reader.readuntil(b"\r\n")
+        line = await reader.line()
         if line == b"\r\n":
             return headers
         name, separator, value = line[:-2].partition(b":")
@@ -56,10 +111,10 @@ async def _read_headers(reader: asyncio.StreamReader) -> dict[bytes, list[bytes]
         )
 
 
-async def _read_chunked(reader: asyncio.StreamReader) -> bytes:
+async def _read_chunked(reader: _ResponseReader) -> bytes:
     body = bytearray()
     while True:
-        line = await reader.readuntil(b"\r\n")
+        line = await reader.line(chunk=True)
         chunk = _CHUNK_LINE.fullmatch(line[:-2])
         if not chunk:
             raise ValueError("Invalid chunk header")
@@ -67,20 +122,29 @@ async def _read_chunked(reader: asyncio.StreamReader) -> bytes:
         if size == 0:
             await _read_headers(reader)
             return bytes(body)
-        body.extend(await reader.readexactly(size))
-        if await reader.readexactly(2) != b"\r\n":
+        body.extend(await reader.exact(size))
+        if await reader.exact(2) != b"\r\n":
             raise ValueError("Invalid chunk terminator")
 
 
-async def _read_response(reader: asyncio.StreamReader) -> dict:
+def _codings(headers: dict[bytes, list[bytes]], name: bytes) -> list[bytes]:
+    values = headers.get(name, [])
+    # RFC 9110 list syntax tolerates a reasonable number of empty elements.
+    if values.count(b"") > 16:
+        raise ValueError("Too many empty HTTP coding elements")
+    return [value for value in values if value]
+
+
+async def _read_response(stream: asyncio.StreamReader, *, allow_transformed: bool) -> dict:
     """Read one successful JSON response, skipping informational responses."""
+    reader = _ResponseReader(stream)
     while True:
-        line = await reader.readuntil(b"\r\n")
+        line = await reader.line()
         status = re.fullmatch(rb"HTTP/1\.[01] ([0-9]{3})(?: [\t -~\x80-\xff]*)?\r\n", line)
         if not status:
             raise ValueError("Invalid HTTP status")
         code = int(status[1])
-        if code == 200:
+        if code == 200 or (allow_transformed and code == 203):
             break
         if not 100 <= code < 200 or code == 101:
             raise ValueError(f"Unexpected HTTP status {code}")
@@ -88,7 +152,10 @@ async def _read_response(reader: asyncio.StreamReader) -> dict:
 
     headers = await _read_headers(reader)
     lengths = headers.get(b"content-length", [])
-    transfer = headers.get(b"transfer-encoding", [])
+    transfer = _codings(headers, b"transfer-encoding")
+    content = _codings(headers, b"content-encoding")
+    if b"transfer-encoding" in headers and not transfer:
+        raise ValueError("Missing transfer coding")
     if b"chunked" in transfer[:-1]:
         raise ValueError("Chunked must be the final transfer coding")
     if lengths and transfer:
@@ -99,24 +166,27 @@ async def _read_response(reader: asyncio.StreamReader) -> dict:
         counts = {int(value) for value in lengths}
         if len(counts) != 1:
             raise ValueError("Conflicting Content-Length values")
-        body = await reader.readexactly(counts.pop())
+        body = await reader.exact(counts.pop())
     elif transfer and transfer[-1] == b"chunked":
         transfer.pop()
         body = await _read_chunked(reader)
     else:
-        body = await reader.read()
+        body = await reader.until_close()
 
     # Undo transfer codings first, then representation codings, in reverse order.
-    for coding in reversed(headers.get(b"content-encoding", []) + transfer):
+    for coding in reversed(content + transfer):
         if coding in (b"gzip", b"x-gzip"):
-            body = gzip.decompress(body)
+            with gzip.GzipFile(fileobj=io.BytesIO(body), mode="rb") as compressed:
+                body = compressed.read(_MAX_BODY_BYTES + 1)
         elif coding == b"deflate":
             decoder = zlib.decompressobj()
-            body = decoder.decompress(body)
+            body = decoder.decompress(body, _MAX_BODY_BYTES + 1)
             if not decoder.eof or decoder.unused_data:
                 raise ValueError("Invalid deflate stream")
         elif coding != b"identity":
             raise ValueError("Unsupported HTTP coding")
+        if len(body) > _MAX_BODY_BYTES:
+            raise ValueError("Decoded response body too large")
 
     def reject_constant(value: str) -> None:
         raise ValueError(f"Invalid JSON constant {value}")
@@ -431,7 +501,7 @@ class FederationManager:
             try:
                 writer.write(request.encode() + body)
                 await writer.drain()
-                return await _read_response(reader)
+                return await _read_response(reader, allow_transformed=heartbeat is None)
             finally:
                 writer.close()
 
@@ -448,7 +518,7 @@ class FederationManager:
         """Pull node state from a peer via GET /federation/nodes."""
         try:
             data = await self._request(peer)
-            nodes = data.get("nodes", {})
+            nodes = data["nodes"]
             if nodes == []:
                 nodes = {}
             health_summary = {
@@ -458,7 +528,7 @@ class FederationManager:
                 cluster_name=peer.name,
                 reachable=True,
                 node_count=len(nodes),
-                live_nodes=data.get("live_nodes", []),
+                live_nodes=data["live_nodes"],
                 health_summary=health_summary,
             )
         except Exception as e:
