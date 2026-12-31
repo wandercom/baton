@@ -1,5 +1,6 @@
 """Canary rollback across routing edits, promotions and timer boundaries."""
 
+import asyncio
 import json
 import random
 from unittest.mock import patch
@@ -13,6 +14,7 @@ from baton.dora import EVENTS_FILE, EventType
 from baton.lifecycle import LifecycleManager
 from baton.schemas import (
     AdapterState,
+    CircuitConfig,
     CircuitState,
     NodeSpec,
     RoutingConfig,
@@ -107,6 +109,52 @@ def test_seed_3_rename_then_spike(project_dir):
     rollout.manager.set_routing("api", _route("base"))
     _samples(rollout.adapter, [600] * 20)
     rollout.rollback("base")
+
+
+@pytest.mark.parametrize("change", ["unchanged", "replacement", "locked"])
+def test_pending_timer_after_apply(project_dir, change):
+    rollout = Rollout(project_dir, _route())
+    rollout.manager._circuit = CircuitConfig(
+        nodes=[NodeSpec(name="api", port=19500)],
+    ).to_circuit_spec()
+    timer = rollout.controller.run()
+    try:
+        timer.send(None)
+        rollout.manager.set_routing("api", _route("base"))
+        _samples(rollout.adapter, [600] * 20)
+        if change != "unchanged":
+            replacement = RoutingConfig(
+                strategy=RoutingStrategy.CANARY,
+                locked=change == "locked",
+                targets=[
+                    RoutingTarget(name="stable", port=39502, weight=90),
+                    RoutingTarget(name="canary", port=39503, weight=10),
+                ],
+            )
+            config = CircuitConfig(
+                nodes=[NodeSpec(name="api", port=19502)],
+                routing={"api": replacement},
+            )
+            with (
+                patch.object(Adapter, "start"),
+                patch.object(AdapterControlServer, "start"),
+                patch("baton.audit_sidecar.AuditSidecar.start"),
+                patch("baton.lifecycle.create_span_exporter", return_value=None),
+            ):
+                asyncio.run(rollout.manager.apply(config))
+            current = rollout.manager.adapters["api"]
+            assert current is not rollout.adapter
+            assert current.routing == replacement
+            rollout.adapter = current
+        with pytest.raises(StopIteration):
+            timer.send(None)
+    finally:
+        timer.close()
+
+    if change == "unchanged":
+        rollout.check(_route("base", 0), ROLLBACK, "rolled_back", False)
+    else:
+        rollout.check(replacement, [EventType.FAILURE_DETECTED], running=False)
 
 
 def test_renamed_stable_server_errors(project_dir):

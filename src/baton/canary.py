@@ -303,6 +303,11 @@ class CanaryController:
         """Revert to 100% stable traffic."""
         self._running = False
         self._outcome = ""
+        # apply() can replace the adapter while the evaluation timer sleeps.
+        adapters = getattr(self._lifecycle, "adapters", None)
+        if isinstance(adapters, dict) and adapters.get(self._node_name) is not self._adapter:
+            return
+
         routing = self._adapter.routing
         if routing is None or routing.locked or routing.strategy != RoutingStrategy.CANARY:
             return
