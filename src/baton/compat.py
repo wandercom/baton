@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass, field
+import re
+from collections.abc import Iterator
+from dataclasses import dataclass, field, replace
 from itertools import product
 from pathlib import Path
 from typing import Any
@@ -80,7 +82,8 @@ def check_compatibility(
         detail = failure.mismatch
         if failure.missing:
             names = ", ".join(repr(name) for name in sorted(failure.missing))
-            detail = f"Missing required properties: {{{names}}}"
+            missing = f"Missing required properties: {{{names}}}"
+            detail = f"{detail}\n{missing}" if detail else missing
         report.add(CompatIssue(
             consumer=name, provider=provider.name,
             path=path, method=method, severity="error", detail=detail,
@@ -93,10 +96,9 @@ class _ContractLoader(yaml.SafeLoader):
 
     def construct_mapping(self, node, deep=False):
         self.flatten_mapping(node)
+        mappings = ("properties", "patternProperties", "schemas", "$defs")
         for key, value in node.value:
-            if key.value in ("properties", "schemas", "$defs") and isinstance(
-                value, yaml.MappingNode
-            ):
+            if key.value in mappings and isinstance(value, yaml.MappingNode):
                 self.flatten_mapping(value)
                 names = [name for name, _ in value.value]
             elif key.value in ("required", "type") and isinstance(
@@ -131,6 +133,7 @@ def _load_api_paths(
     if not spec or "paths" not in spec:
         return {}
 
+    document = _Document(spec)
     result: dict[str, dict[str, Any]] = {}
     for path_str, methods in spec.get("paths", {}).items():
         result[path_str] = {}
@@ -138,22 +141,22 @@ def _load_api_paths(
             if method.startswith("x-") or method == "parameters":
                 continue
             result[path_str][method.upper()] = _extract_response_schema(
-                operation, spec
+                operation, document
             )
     return result
 
 
-def _extract_response_schema(operation: dict, spec: dict) -> Any:
+def _extract_response_schema(operation: dict, document: _Document) -> _Schema | None:
     """Extract the success response schema from an operation."""
     responses = operation.get("responses", {})
     success = responses.get("200") or responses.get("201") or {}
     content = success.get("content", {}).get("application/json", {})
     schema = content.get("schema")
-    if isinstance(schema, dict) and schema.keys() == {"$ref"}:
-        ref = schema["$ref"]
-        if isinstance(ref, str) and _resolve(spec, ref) is None:
-            return None
-    return _Schema(spec, (schema,)) if schema is not None else None
+    if schema is None:
+        return None
+    if document.reference_only(schema) and document.resolve(schema) is None:
+        return None
+    return _Schema(document, (schema,))
 
 
 def _compare_paths(
@@ -197,19 +200,95 @@ class _Failure:
         self.mismatch = self.mismatch or other.mismatch
 
 
+def _literal(value: Any) -> tuple[str, Any]:
+    """JSON equality distinguishes booleans from numbers, including 0 and 1."""
+    if value is None:
+        return "null", None
+    if isinstance(value, bool):
+        return "boolean", value
+    if isinstance(value, (int, float)):
+        kind = "integer" if isinstance(value, int) or value.is_integer() else "number"
+        return kind, value
+    if isinstance(value, list):
+        return "array", tuple(map(_literal, value))
+    if isinstance(value, dict):
+        return "object", frozenset((k, _literal(v)) for k, v in value.items())
+    return "string", value
+
+
+def _patterns(part: dict, name: str) -> list[Any]:
+    return [
+        rule for pattern, rule in (part.get("patternProperties") or {}).items()
+        if re.search(pattern, name)
+    ]
+
+
 @dataclass
 class _Branch:
     """Conjunctive constraints at one location in one choice of alternatives."""
 
     parts: tuple[dict, ...] = ()
     # Each rule constrains names outside its own evaluated property set.
-    restrictions: tuple[tuple[set[str], Any], ...] = ()
+    restrictions: tuple[tuple[tuple[dict, ...], Any], ...] = ()
+    excluded: tuple[_Branch, ...] = ()
 
     def combine(self, other: _Branch) -> _Branch:
-        return _Branch(self.parts + other.parts, self.restrictions + other.restrictions)
+        return _Branch(
+            self.parts + other.parts,
+            self.restrictions + other.restrictions,
+            self.excluded + other.excluded,
+        )
+
+    def required(self) -> set[str]:
+        return {
+            name if isinstance(name, str) else json.dumps(name)
+            for part in self.parts for name in part.get("required") or []
+        }
 
     def properties(self) -> set[str]:
         return {name for part in self.parts for name in part.get("properties") or {}}
+
+    def closed(self) -> bool:
+        return any(
+            rule is False and not any(p.get("patternProperties") for p in scope)
+            for scope, rule in self.restrictions
+        ) or any(p.get("maxProperties") == 0 for p in self.parts)
+
+    def rules(self, name: str) -> tuple[Any, ...]:
+        rules = []
+        for part in self.parts:
+            properties = part.get("properties") or {}
+            if name in properties:
+                rules.append(properties[name])
+            rules.extend(_patterns(part, name))
+        for scope, rule in self.restrictions:
+            if not any(
+                name in (p.get("properties") or {}) or _patterns(p, name)
+                for p in scope
+            ):
+                rules.append(rule)
+        return tuple(rules)
+
+    def values(self) -> dict[tuple, Any] | None:
+        """Intersect finite value constraints, retaining their original JSON values."""
+        result = None
+        for part in self.parts:
+            for key in ("const", "enum"):
+                if key not in part:
+                    continue
+                values = [part[key]] if key == "const" else part[key]
+                options = {_literal(v): v for v in values}
+                if result is None:
+                    result = options
+                else:
+                    result = {k: v for k, v in result.items() if k in options}
+        if result is not None:
+            kinds = self.types()
+            if kinds is not None:
+                if "number" in kinds:
+                    kinds.add("integer")
+                result = {k: v for k, v in result.items() if k[0] in kinds}
+        return result
 
     def types(self) -> set[str] | None:
         allowed: set[str] | None = None
@@ -230,12 +309,56 @@ class _Branch:
         return allowed
 
 
-def _resolve(document: dict, ref: str) -> Any:
-    """Resolve a local JSON pointer without fetching external documents."""
-    if not ref.startswith("#/"):
-        return None
-    target: Any = document
-    for token in unquote(ref[2:]).split("/"):
+class _Document:
+    """Local references are relative to the enclosing schema resource."""
+
+    def __init__(self, spec: dict):
+        self.spec = spec
+        self.legacy = str(spec.get("openapi", "")).startswith("3.0.")
+        self.resources: dict[int, dict] = {}
+        self.anchors: dict[tuple[int, str], dict] = {}
+        if not self.legacy:
+            self._index(spec, spec, set())
+
+    def _index(self, node: Any, root: dict, seen: set[int]) -> None:
+        if not isinstance(node, (dict, list)) or id(node) in seen:
+            return
+        seen.add(id(node))
+        if isinstance(node, list):
+            for child in node:
+                self._index(child, root, seen)
+            return
+        if isinstance(node.get("$id"), str):
+            root = node
+        if "$ref" in node:
+            self.resources[id(node)] = root
+        anchor = node.get("$anchor")
+        if isinstance(anchor, str):
+            self.anchors[id(root), anchor] = node
+        for child in node.values():
+            self._index(child, root, seen)
+
+    def reference_only(self, node: Any) -> bool:
+        return (
+            isinstance(node, dict) and isinstance(node.get("$ref"), str)
+            and (self.legacy or node.keys() == {"$ref"})
+        )
+
+    def resolve(self, node: dict) -> Any:
+        ref = node["$ref"]
+        if not ref.startswith("#"):
+            return None
+        root = self.resources.get(id(node), self.spec)
+        fragment = unquote(ref[1:])
+        if not fragment:
+            return root
+        if not fragment.startswith("/"):
+            return self.anchors.get((id(root), fragment))
+        return _pointer(root, fragment)
+
+
+def _pointer(target: Any, fragment: str) -> Any:
+    for token in fragment[1:].split("/"):
         key = token.replace("~1", "/").replace("~0", "~")
         if isinstance(target, dict):
             target = target.get(key)
@@ -249,28 +372,31 @@ def _resolve(document: dict, ref: str) -> Any:
     return target
 
 
-def _expand(document: dict, node: Any, seen: frozenset[int]) -> list[_Branch]:
+def _expand(document: _Document, node: Any, seen: frozenset[int]) -> list[_Branch]:
     """Distribute allOf and reference siblings over independent oneOf choices."""
     if node is False:
         return []
     if not isinstance(node, dict) or id(node) in seen:
         return [_Branch()]
     seen = seen | {id(node)}
+    if document.reference_only(node):
+        return _expand(document, document.resolve(node), seen)
     base = _Branch((node,))
     if "additionalProperties" in node:
-        base.restrictions = ((base.properties(), node["additionalProperties"]),)
+        base.restrictions = ((base.parts, node["additionalProperties"]),)
     branches = [base]
     members = list(node.get("allOf") or [])
     if isinstance(node.get("$ref"), str):
-        members.append(_resolve(document, node["$ref"]))
+        members.append(document.resolve(node))
     for member in members:
         choices = _expand(document, member, seen)
         branches = [a.combine(b) for a, b in product(branches, choices)]
     if node.get("oneOf"):
-        choices = [
-            branch for option in node["oneOf"]
-            for branch in _expand(document, option, seen)
-        ]
+        options = [_expand(document, option, seen) for option in node["oneOf"]]
+        choices = []
+        for i, option in enumerate(options):
+            others = tuple(b for j, group in enumerate(options) if j != i for b in group)
+            choices.extend(b.combine(_Branch(excluded=others)) for b in option)
         branches = [a.combine(b) for a, b in product(branches, choices)]
 
     # Unlike additionalProperties, unevaluatedProperties sees fields evaluated
@@ -278,14 +404,14 @@ def _expand(document: dict, node: Any, seen: frozenset[int]) -> list[_Branch]:
     if "unevaluatedProperties" in node:
         for branch in branches:
             if not branch.restrictions:
-                rule = (branch.properties(), node["unevaluatedProperties"])
+                rule = (branch.parts, node["unevaluatedProperties"])
                 branch.restrictions = (rule,)
     return branches
 
 
 @dataclass
 class _Schema:
-    document: dict
+    document: _Document
     nodes: tuple[Any, ...]
 
     def identity(self) -> frozenset[int]:
@@ -293,14 +419,20 @@ class _Schema:
         identities = set()
         for node in self.nodes:
             visited = set()
-            while isinstance(node, dict) and node.keys() == {"$ref"}:
-                ref = node["$ref"]
-                if not isinstance(ref, str) or ref in visited:
-                    break
-                visited.add(ref)
-                node = _resolve(self.document, ref)
+            while self.document.reference_only(node) and id(node) not in visited:
+                visited.add(id(node))
+                node = self.document.resolve(node)
             identities.add(id(node))
         return frozenset(identities)
+
+    def finite_values(self) -> dict[tuple, Any] | None:
+        values = {}
+        for branch in self.branches():
+            options = branch.values()
+            if options is None:
+                return None
+            values.update(options)
+        return values
 
     def branches(self) -> list[_Branch]:
         groups = [_expand(self.document, node, frozenset()) for node in self.nodes]
@@ -309,9 +441,77 @@ class _Schema:
             branch = _Branch()
             for part in parts:
                 branch = branch.combine(part)
-            if branch.types() != set():
+            if branch.types() != set() and branch.values() != {}:
                 result.append(branch)
         return result
+
+
+def _covers_object(
+    other: _Branch,
+    required: set[str],
+    allowed: set[str] | None,
+    properties: dict[str, _Schema],
+) -> bool:
+    """Can we prove that every such object also matches another oneOf option?"""
+    kinds = other.types()
+    if kinds is not None and "object" not in kinds:
+        return False
+    if other.excluded or not other.required() <= required:
+        return False
+    values = other.values()
+    if values is not None and (allowed != set() or _literal({}) not in values):
+        return False
+    for part in other.parts:
+        if len(required) < part.get("minProperties", 0):
+            return False
+        maximum = part.get("maxProperties")
+        if maximum is not None and (allowed is None or len(allowed) > maximum):
+            return False
+    if allowed is None:
+        if other.restrictions or any(p.get("patternProperties") for p in other.parts):
+            return False
+        allowed = other.properties()
+    for name in allowed:
+        for rule in other.rules(name):
+            if rule is False:
+                return False
+            if not rule or rule is True:
+                continue
+            child = properties.get(name)
+            if child is None:
+                return False
+            if any(_literal(rule) == _literal(node) for node in child.nodes):
+                continue
+            if not rule.keys() <= {"const", "enum", "type"}:
+                return False
+            values = child.finite_values()
+            constraint = _Branch((rule,))
+            options = constraint.values()
+            if values is None or options is None or not values.keys() <= options.keys():
+                return False
+    return True
+
+
+def _exclusive_object(
+    branch: _Branch, required: set[str], properties: dict[str, _Schema],
+) -> bool:
+    """Remove overlaps, including an option that covers just the empty object."""
+    allowed = set(properties) | required if branch.closed() else None
+    for other in branch.excluded:
+        if _covers_object(other, required, allowed, properties):
+            return False
+        # If omitting a field forces a second match, that field is mandatory
+        # in every exclusive instance. The converse makes it unavailable.
+        for name in sorted(set(properties) - required):
+            if allowed is not None and _covers_object(
+                other, required, allowed - {name}, properties,
+            ):
+                required.add(name)
+            elif _covers_object(other, required | {name}, allowed, properties):
+                properties.pop(name)
+                if allowed is not None:
+                    allowed.remove(name)
+    return True
 
 
 @dataclass
@@ -320,33 +520,56 @@ class _Shape:
     required: set[str]
     properties: dict[str, _Schema]
     items: _Schema | None
+    value: tuple | None
+    branch: _Branch
+
+    def offers(self, choices: list[_Shape]) -> Iterator[_Shape]:
+        """Different values of a discriminator may select different client branches."""
+        if len(choices) < 2 or self.kind not in (None, "object"):
+            yield self
+            return
+        variants = {}
+        for name, child in self.properties.items():
+            values = child.finite_values()
+            if not values or len(values) < 2:
+                continue
+            if any(
+                name in c.properties and c.properties[name].finite_values() is not None
+                for c in choices
+            ):
+                variants[name] = [
+                    _Schema(child.document, child.nodes + ({"const": value},))
+                    for value in values.values()
+                ]
+        if not variants:
+            yield self
+            return
+        for combo in product(*variants.values()):
+            yield replace(self, properties=self.properties | dict(zip(variants, combo)))
+
+    def overlaps(self, wanted: _Shape) -> bool:
+        allowed = self.properties.keys() | self.required if self.branch.closed() else None
+        return any(
+            _covers_object(other, self.required, allowed, self.properties)
+            for other in wanted.branch.excluded
+        )
 
 
-def _shapes(schema: _Schema) -> list[_Shape]:
+def _shapes(schema: _Schema, *, provider: bool = False) -> list[_Shape]:
     shapes = []
     blocked = []
     for branch in schema.branches():
-        required = {
-            name if isinstance(name, str) else json.dumps(name)
-            for p in branch.parts for name in p.get("required") or []
-        }
-        names = branch.properties()
+        required = branch.required()
         properties = {}
         possible = True
-        prohibited = any(
-            rule is False and required - evaluated
-            for evaluated, rule in branch.restrictions
-        )
-        for name in names:
-            rules = [
-                rule for evaluated, rule in branch.restrictions if name not in evaluated
-            ]
-            if any(rule is False for rule in rules):
+        prohibited = False
+        names = branch.properties()
+        for name in names | required:
+            nodes = branch.rules(name)
+            if any(node is False for node in nodes):
+                if name in required:
+                    prohibited = True
                 continue
-            nodes = tuple(
-                p["properties"][name] for p in branch.parts
-                if name in (p.get("properties") or {})
-            ) + tuple(rule for rule in rules if isinstance(rule, dict))
             child = _Schema(schema.document, nodes)
             # Conflicting constraints on a required value rule out the
             # entire object. An optional conflicting value can be omitted.
@@ -354,14 +577,35 @@ def _shapes(schema: _Schema) -> list[_Shape]:
                 if name in required:
                     possible = False
                 continue
-            properties[name] = child
+            if name in names:
+                properties[name] = child
+        if any(p.get("maxProperties") == 0 for p in branch.parts):
+            properties.clear()
+            possible = not required
+        if branch.excluded and possible and not prohibited:
+            possible = _exclusive_object(branch, required, properties)
         nodes = tuple(p["items"] for p in branch.parts if "items" in p)
-        items = _Schema(schema.document, nodes) if nodes else None
+        items = _Schema(schema.document, nodes) if nodes or provider else None
+        empty_array = any(p.get("maxItems") == 0 for p in branch.parts)
         kinds = branch.types()
-        for kind in sorted(kinds) if kinds else [None]:
+        values = branch.values()
+        variants: list[tuple[str | None, tuple | None]] = []
+        if values is not None:
+            for key in values:
+                kind = key[0]
+                if kind == "integer" and kinds and "number" in kinds and "integer" not in kinds:
+                    kind = "number"
+                variants.append((kind, key))
+        elif kinds:
+            variants.extend((kind, None) for kind in sorted(kinds))
+        else:
+            variants.append((None, None))
+        for kind, value in variants:
             if kind in (None, "object") and not possible:
                 continue
-            shape = _Shape(kind, required, properties, items)
+            shape = _Shape(
+                kind, required, properties, None if empty_array else items, value, branch,
+            )
             if kind in (None, "object") and prohibited:
                 blocked.append(shape)
             else:
@@ -397,7 +641,10 @@ def _compare_schemas(
                 kinds.add("object")
             if choice.items:
                 kinds.add("array")
-    for offered in _shapes(actual):
+    offers = _shapes(actual, provider=True)
+    if not choices and offers and any(b.excluded for b in expected.branches()):
+        return _Failure(mismatch="No exclusive oneOf alternative accepts the response")
+    for offered in (variant for shape in offers for variant in shape.offers(choices)):
         # An untyped provider still needs to cover object/array requirements.
         # A null alternative cannot satisfy the object part of a union.
         if offered.kind is None and kinds:
@@ -416,11 +663,24 @@ def _match_shape(
     seen: frozenset,
 ) -> _Failure:
     attempts = []
+    ambiguous = False
     for wanted in choices:
         if wanted.kind and kind and wanted.kind != kind:
-            continue
+            # An integral literal is also a number. Keep the original mismatch
+            # when both contracts explicitly declare different numeric types.
+            if {wanted.kind, kind} != {"integer", "number"}:
+                continue
+            if wanted.branch.types() and offered.branch.types():
+                continue
+            if kind == "number" and (not offered.value or offered.value[0] != "integer"):
+                continue
         attempt = _Failure()
-        if kind in (None, "object"):
+        if (
+            wanted.value is not None and offered.value is not None
+            and wanted.value != offered.value
+        ):
+            attempt.mismatch = "Value mismatch: incompatible const or enum"
+        if kind == "object":
             for name in wanted.required - offered.properties.keys():
                 attempt.missing.add(_field_path(prefix, name))
             common = wanted.properties.keys() & offered.properties.keys()
@@ -429,14 +689,19 @@ def _match_shape(
                     wanted.properties[name], offered.properties[name],
                     _field_path(prefix, name), seen,
                 ))
-        if kind in (None, "array") and wanted.items and offered.items:
+        if kind == "array" and wanted.items and offered.items:
             attempt.update(_compare_schemas(
                 wanted.items, offered.items, prefix + "[]", seen,
             ))
         if not attempt:
+            if kind == "object" and offered.overlaps(wanted):
+                ambiguous = True
+                continue
             return attempt
         attempts.append(attempt)
 
+    if ambiguous:
+        return _Failure(mismatch="Multiple oneOf alternatives match the response")
     if not attempts:
         if not choices:
             return _Failure()
@@ -448,7 +713,7 @@ def _match_shape(
     applicable = [a for a in attempts if not a.mismatch] or attempts
     shared = set.intersection(*(a.missing for a in applicable))
     if shared:
-        return _Failure(missing=shared)
+        return _Failure(missing=shared, mismatch=applicable[0].mismatch)
     failure = _Failure()
     for attempt in applicable:
         failure.update(attempt)

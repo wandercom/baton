@@ -432,3 +432,162 @@ def test_retry_and_concurrent_reads(tmp_path: Path):
         _assert_report(report, {})
     for report in reports:
         _assert_report(report, {(name, "GET", "/linked"): {"[].code"} for name in ("c", "d")})
+
+
+@pytest.mark.parametrize("cat, dog", [
+    ({"const": "cat"}, {"const": "dog"}),
+    ({"enum": ["cat", "kitten"]}, {"enum": ["dog"]}),
+])
+def test_discriminator_selects_applicable_requirements(tmp_path: Path, cat, dog):
+    client = _spec({"oneOf": [_requires(kind=cat, id={}), _requires(kind=dog)]})
+    actual = _requires(kind={"const": "cat"})
+    removed = _read(tmp_path, _spec(actual), c=client)
+    restored = _read(tmp_path, _spec(_requires(kind=cat, id=STRING)), c=client)
+    other = _read(tmp_path, _spec(_requires(kind=dog)), c=client)
+
+    _assert_report(removed, {("c", "GET", "/x"): {"id"}})
+    _assert_report(restored, {})
+    _assert_report(other, {})
+
+
+def test_omitted_items_still_allow_objects(tmp_path: Path):
+    client = _linked(_requires(id=STRING))
+    removed = _read(tmp_path, _spec({"type": "array", "minItems": 1}), c=client)
+    empty = _read(tmp_path, _spec({"type": "array", "maxItems": 0}), c=client)
+    restored = _read(tmp_path, _spec(_array(_closed(id=STRING))), c=client)
+
+    _assert_report(removed, {("c", "GET", "/x"): {"[].id"}})
+    _assert_report(empty, {})
+    _assert_report(restored, {})
+
+
+@pytest.mark.parametrize("resource", [False, True])
+def test_anchor_in_each_array_resource(tmp_path: Path, resource):
+    def document(item):
+        rows = _array({"$ref": "#Item"})
+        rows["$defs"] = {"Row": {"$anchor": "Item", **item}}
+        if resource:
+            rows["$id"] = "https://example.invalid/rows"
+        decoy = {"$id": "https://example.invalid/other", "$anchor": "Item", **_closed()}
+        return _spec(ITEM, schemas={"Other": decoy, "Item": rows})
+
+    client = document(_requires(id=STRING))
+    removed = _read(tmp_path, document(_closed()), c=client)
+    restored = _read(tmp_path, document(_closed(id=STRING)), c=client)
+
+    _assert_report(removed, {("c", "GET", "/x"): {"[].id"}})
+    _assert_report(restored, {})
+
+
+def test_oneof_excludes_empty_object_on_both_sides(tmp_path: Path):
+    exclusive = _spec({"oneOf": [_closed(id={}), _closed()]})
+    offered = _read(tmp_path, exclusive, c=_spec(_requires(id={})))
+    removed = _read(tmp_path, _spec(_closed()), c=exclusive)
+    restored = _read(tmp_path, _spec(_closed(id=STRING)), c=exclusive)
+
+    _assert_report(offered, {})
+    _assert_report(removed, {("c", "GET", "/x"): {"id"}})
+    _assert_report(restored, {})
+
+
+@pytest.mark.parametrize("version", ["3.0.3", "3.1.0"])
+def test_reference_siblings_follow_document_version(tmp_path: Path, version):
+    consumer = _spec({**ITEM, "required": ["id"]}, schemas={"Item": _object()}, version=version)
+    provider = _spec(
+        {**ITEM, "additionalProperties": False},
+        schemas={"Item": _object(id=STRING)}, version=version,
+    )
+    expected = {("c", "GET", "/x"): {"id"}} if version == "3.1.0" else {}
+    _assert_report(_read(tmp_path, _spec(_object()), c=consumer), expected)
+    _assert_report(_read(tmp_path, provider, c=_spec(_requires(id=STRING))), expected)
+
+
+@pytest.mark.parametrize("closure", ["additionalProperties", "unevaluatedProperties"])
+def test_pattern_evaluates_declared_property_before_closure(tmp_path: Path, closure):
+    client = _spec(_requires(id=STRING))
+
+    def read(pattern):
+        rule = {"patternProperties": {pattern: STRING}, closure: False}
+        return _read(tmp_path, _spec({"allOf": [_object(id=STRING), rule]}), c=client)
+
+    _assert_report(read("^i"), {})
+    _assert_report(read("^I"), {("c", "GET", "/x"): {"id"}})
+
+
+def test_string_requirements_do_not_apply_to_untyped_provider(tmp_path: Path):
+    client = _spec({"type": "string", "required": ["id"]})
+    _assert_report(_read(tmp_path, _spec({"properties": {}}), c=client), {})
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_grouped_operation_keeps_type_and_missing_fields(tmp_path: Path, reverse):
+    (tmp_path / "p.json").write_text(json.dumps(_spec(_object())))
+    (tmp_path / "fields.json").write_text(json.dumps(_spec(_requires(id=STRING))))
+    (tmp_path / "type.json").write_text(json.dumps(_spec(STRING)))
+    dependencies = [
+        DependencySpec(name="p", expected_api="fields.json"),
+        DependencySpec(name="p", expected_api="type.json"),
+    ]
+    if reverse:
+        dependencies.reverse()
+    consumer = ServiceManifest(name="c", dependencies=dependencies)
+    provider = ServiceManifest(name="p", api_spec="p.json")
+
+    report = check_compatibility(provider, [consumer], tmp_path)
+
+    assert not report.compatible
+    issue, = report.issues
+    assert (issue.consumer, issue.provider, issue.method, issue.path) == ("c", "p", "GET", "/x")
+    assert issue.severity == "error"
+    assert "Type mismatch: expected 'string', got 'object'" in issue.detail
+    assert "Missing required properties: {'id'}" in issue.detail
+
+
+def test_enum_values_use_separate_client_alternatives(tmp_path: Path):
+    client = _spec({"oneOf": [
+        _requires(kind={"const": "cat"}, id={}),
+        _requires(kind={"const": "dog"}),
+    ]})
+    kind = {"enum": ["cat", "dog"]}
+    removed = _read(tmp_path, _spec(_requires(kind=kind)), c=client)
+    restored = _read(tmp_path, _spec(_requires(kind=kind, id=STRING)), c=client)
+
+    _assert_report(removed, {("c", "GET", "/x"): {"id"}})
+    _assert_report(restored, {})
+
+
+def test_client_oneof_rejects_two_simultaneous_matches(tmp_path: Path):
+    client = _spec({"oneOf": [_requires(id={}), _requires(other={})]})
+    provider = _spec(_requires(id=STRING, other=INTEGER))
+    report = _read(tmp_path, provider, c=client)
+
+    assert not report.compatible
+    issue, = report.issues
+    assert (issue.consumer, issue.path, issue.method, issue.severity) == ("c", "/x", "GET", "error")
+    assert "oneOf" in issue.detail
+
+
+def test_duplicate_empty_alternatives_are_not_valid_choices(tmp_path: Path):
+    duplicate = _spec({"oneOf": [_closed(), _closed()]})
+    client = _spec(_requires(id={}))
+    provider = _spec({"oneOf": [_requires(id={}), _closed(), _closed()]})
+    offered = _read(tmp_path, provider, c=client)
+    rejected = _read(tmp_path, _spec(_closed()), c=duplicate)
+
+    _assert_report(offered, {})
+    assert not rejected.compatible
+    issue, = rejected.issues
+    assert "oneOf" in issue.detail
+
+
+def test_integral_enum_preserves_explicit_number_type(tmp_path: Path):
+    numbers = _spec({"type": "number"})
+    choices = _spec({"type": "number", "enum": [0, -1, 10**60]})
+    _assert_report(_read(tmp_path, choices, c=numbers), {})
+    _assert_report(_read(tmp_path, numbers, c=choices), {})
+    _assert_report(_read(tmp_path, _spec({"const": 1}), c=numbers), {})
+
+    mismatch = _read(tmp_path, _spec(INTEGER), c=numbers)
+    assert not mismatch.compatible
+    issue, = mismatch.issues
+    assert issue.detail == "Type mismatch: expected 'number', got 'integer'"
