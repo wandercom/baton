@@ -150,7 +150,7 @@ class ServiceLogCollector:
         # Take the snapshot before the iterator can wait or read ahead.
         try:
             history_size = path.stat().st_size
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             history_size = 0
         return _follow_records(path, history_size, last_n, poll_interval, node, severity)
 

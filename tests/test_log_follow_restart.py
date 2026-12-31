@@ -207,6 +207,20 @@ def _two_collectors(project_dir):
         ServiceLogCollector(project_dir).handler("a", "stderr", message)
 
 
+@pytest.mark.parametrize("placeholder", [False, True])
+def test_cli_waits_for_log_directory(project_dir, monkeypatch, capsys, placeholder):
+    baton_path = project_dir / ".baton"
+    if placeholder:
+        baton_path.touch()
+
+    def start_collector():
+        if placeholder:
+            baton_path.rename(project_dir / "placeholder")
+        ServiceLogCollector(project_dir).handler("a", "stderr", "first")
+
+    assert _cli(project_dir, monkeypatch, capsys, 1, [start_collector]) == ["first"]
+
+
 def test_missing_log_has_no_saved_lines(project_dir, monkeypatch):
     assert _follow(
         project_dir, monkeypatch, [lambda: _two_collectors(project_dir), _idle],
