@@ -7,9 +7,12 @@ fingerprints in log output.
 
 from __future__ import annotations
 
+import codecs
+import errno
 import json
 import re
 import time
+from collections import deque
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
@@ -145,40 +148,79 @@ class ServiceLogCollector:
     ) -> Iterator[dict]:
         """Yield recent records, then wait for and yield newly appended records."""
         path = Path(project_dir) / BATON_DIR / LOGS_FILE
-        while not path.exists():
-            time.sleep(poll_interval)
+        # Take the snapshot before the iterator can wait or read ahead.
+        try:
+            history_size = path.stat().st_size
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                raise
+            history_size = 0
+        return _follow_records(path, history_size, last_n, poll_interval, node, severity)
 
-        with open(path) as log_file:
-            history: list[str] = []
-            while True:
-                offset = log_file.tell()
-                line = log_file.readline()
-                if not line:
-                    break
-                if not line.endswith("\n"):
-                    log_file.seek(offset)
-                    break
-                history.append(line)
 
-            if last_n is not None:
-                history = history[-last_n:]
-            for line in history:
-                if not line.strip():
-                    continue
-                record = json.loads(line)
-                if _matches_filters(record, node=node, severity=severity):
-                    yield record
+def _follow_records(
+    path: Path,
+    history_size: int,
+    last_n: int | None,
+    poll_interval: float,
+    node: str | None,
+    severity: str | None,
+) -> Iterator[dict]:
+    while not path.exists():
+        time.sleep(poll_interval)
 
-            while True:
-                offset = log_file.tell()
-                line = log_file.readline()
-                if not line or not line.endswith("\n"):
-                    log_file.seek(offset)
+    with open(path) as log_file:
+        # Share decoder and line state across chunks and the history boundary.
+        decoder = codecs.getincrementaldecoder(log_file.encoding)()
+        pending: list[str] = []
+        after_cr = False
+
+        def read_lines(remaining: int | None) -> Iterator[str]:
+            nonlocal after_cr
+            while remaining is None or remaining > 0:
+                size = 65536 if remaining is None else min(remaining, 65536)
+                data = log_file.buffer.read(size)
+                if not data:
+                    if remaining is not None:
+                        return
                     time.sleep(poll_interval)
                     continue
+                if remaining is not None:
+                    remaining -= len(data)
 
-                if not line.strip():
+                text = decoder.decode(data)
+                if not text:
                     continue
-                record = json.loads(line)
-                if _matches_filters(record, node=node, severity=severity):
-                    yield record
+                # A bare CR completes a line even if its LF arrives later.
+                if after_cr and text.startswith("\n"):
+                    text = text[1:]
+                after_cr = text.endswith("\r")
+                lines = re.split(r"\r\n?|\n", text)
+                tail = lines.pop()
+                if lines and pending:
+                    lines[0] = "".join(pending) + lines[0]
+                    pending.clear()
+                if tail:
+                    pending.append(tail)
+                yield from lines
+
+        def selected_lines() -> Iterator[str]:
+            saved = read_lines(history_size)
+            if last_n is None:
+                yield from saved
+            elif last_n < 0:
+                # Match read_jsonl's lines[-last_n:] for negative limits.
+                for index, line in enumerate(saved):
+                    if index >= -last_n:
+                        yield line
+            else:
+                yield from deque(saved, maxlen=min(last_n, history_size))
+            yield from read_lines(None)
+
+        for line in selected_lines():
+            line = line.strip()
+            if not line:
+                continue
+            record = json.loads(line)
+            if _matches_filters(record, node=node, severity=severity):
+                yield record
