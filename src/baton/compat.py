@@ -95,24 +95,50 @@ class _ContractLoader(yaml.SafeLoader):
     """Keep the original spelling of schema names before YAML coerces scalars."""
 
     def construct_mapping(self, node, deep=False):
+        # Aliases share PyYAML's cache. Read names directly from their scalar
+        # nodes, but let the loader construct (and reuse) the original children.
+        def as_name(name):
+            if isinstance(name, yaml.ScalarNode):
+                return name.value
+            return self.construct_object(name, deep)
+
+        # Object keys inside const and enum are field names too. Keep a
+        # separate cache so aliases still work in ordinary scalar contexts.
+        literals = {}
+
+        def literal(value):
+            if value in literals:
+                return literals[value]
+            if value.tag == "tag:yaml.org,2002:map":
+                self.flatten_mapping(value)
+                mapping = literals[value] = {}
+                mapping.update((as_name(k), literal(v)) for k, v in value.value)
+                return mapping
+            if value.tag == "tag:yaml.org,2002:seq":
+                sequence = literals[value] = []
+                sequence.extend(literal(v) for v in value.value)
+                return sequence
+            return self.construct_object(value, deep)
+
         self.flatten_mapping(node)
         mappings = ("properties", "patternProperties", "schemas", "$defs")
+        result = {}
         for key, value in node.value:
-            if key.value in mappings and isinstance(value, yaml.MappingNode):
+            name = self.construct_object(key, deep)
+            if name in mappings and value.tag == "tag:yaml.org,2002:map":
                 self.flatten_mapping(value)
-                names = [name for name, _ in value.value]
-            elif key.value in ("required", "type") and isinstance(
-                value, yaml.SequenceNode
-            ):
-                names = value.value
-            elif key.value == "type" and value.value == "null":
-                names = [value]
+                result[name] = {
+                    as_name(k): self.construct_object(child, deep) for k, child in value.value
+                }
+            elif name in ("required", "type") and value.tag == "tag:yaml.org,2002:seq":
+                result[name] = [as_name(n) for n in value.value]
+            elif name in ("const", "enum"):
+                result[name] = literal(value)
+            elif name == "type" and value.value == "null":
+                result[name] = "null"
             else:
-                continue
-            for name in names:
-                if isinstance(name, yaml.ScalarNode):
-                    name.tag = "tag:yaml.org,2002:str"
-        return super().construct_mapping(node, deep)
+                result[name] = self.construct_object(value, deep)
+        return result
 
 
 def _load_api_paths(
@@ -223,6 +249,9 @@ def _patterns(part: dict, name: str) -> list[Any]:
     ]
 
 
+_Identity = frozenset[int | tuple[int, ...]]
+
+
 @dataclass
 class _Branch:
     """Conjunctive constraints at one location in one choice of alternatives."""
@@ -231,6 +260,13 @@ class _Branch:
     # Each rule constrains names outside its own evaluated property set.
     restrictions: tuple[tuple[tuple[dict, ...], Any], ...] = ()
     excluded: tuple[_Branch, ...] = ()
+
+    @classmethod
+    def from_node(cls, node: dict) -> _Branch:
+        branch = cls((node,))
+        if "additionalProperties" in node:
+            branch.restrictions = ((branch.parts, node["additionalProperties"]),)
+        return branch
 
     def combine(self, other: _Branch) -> _Branch:
         return _Branch(
@@ -247,6 +283,9 @@ class _Branch:
 
     def properties(self) -> set[str]:
         return {name for part in self.parts for name in part.get("properties") or {}}
+
+    def item_rules(self) -> tuple[Any, ...]:
+        return tuple(p["items"] for p in self.parts if "items" in p)
 
     def limits(self, unit: str) -> tuple[int, int | None]:
         """Intersect valid JSON Schema count bounds from all conjuncts."""
@@ -265,8 +304,28 @@ class _Branch:
                     maximum = count
         return minimum, maximum
 
+    def accepts_type(self, kind: str | None) -> bool:
+        kinds = self.types()
+        return kinds is None or kind in kinds or (kind == "integer" and "number" in kinds)
+
+    def covers_scalars(self, kind: str | None = None, value: tuple | None = None) -> bool:
+        """Check one scalar kind, or all scalar kinds if no type is declared."""
+        if not self.accepts_type(kind):
+            return False
+        options = self.values()
+        if self.excluded or (options is not None and value not in options):
+            return False
+        predicates = {"not", "if", "anyOf"}
+        if kind in (None, "string"):
+            predicates.update(("minLength", "maxLength", "pattern", "format"))
+        if kind in (None, "number", "integer"):
+            predicates.update((
+                "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+            ))
+        return not any(predicates.intersection(part) for part in self.parts)
+
     def finite_names(
-        self, document: _Document, memo: dict[frozenset[int], bool],
+        self, document: _Document, memo: dict[_Identity, bool],
     ) -> set[str] | None:
         """Find a finite upper bound on names, if any one scope imposes one."""
         for scope, rule in self.restrictions:
@@ -319,6 +378,13 @@ class _Branch:
                 else:
                     result = {k: v for k, v in result.items() if k in options}
         if result is not None:
+            minimum, maximum = self.limits("Length")
+            result = {
+                key: value for key, value in result.items()
+                if not isinstance(value, str) or (
+                    minimum <= len(value) and (maximum is None or len(value) <= maximum)
+                )
+            }
             kinds = self.types()
             if kinds is not None:
                 if "number" in kinds:
@@ -342,6 +408,10 @@ class _Branch:
                     kinds.add("integer")
                 kinds &= allowed
             allowed = kinds
+        if allowed and "string" in allowed:
+            minimum, maximum = self.limits("Length")
+            if maximum is not None and minimum > maximum:
+                allowed.remove("string")
         return allowed
 
 
@@ -353,8 +423,26 @@ class _Document:
         self.legacy = str(spec.get("openapi", "")).startswith("3.0.")
         self.resources: dict[int, dict] = {}
         self.anchors: dict[tuple[int, str], dict] = {}
+        self.literals: dict[int, _Branch] = {}
         if not self.legacy:
             self._index(spec, spec, set())
+
+    def literal(self, value: Any) -> _Branch:
+        """Keep synthesized nodes alive for the document's identity-based recursion checks."""
+        key = id(value)
+        if key not in self.literals:
+            exact: dict[str, Any] = {"const": value}
+            if isinstance(value, dict):
+                exact.update(
+                    properties={k: {"const": v} for k, v in value.items()},
+                    required=list(value), additionalProperties=False,
+                )
+            elif isinstance(value, list):
+                exact["minItems"] = exact["maxItems"] = len(value)
+                if value:
+                    exact["items"] = {"enum": value}
+            self.literals[key] = _Branch.from_node(exact)
+        return self.literals[key]
 
     def _index(self, node: Any, root: dict, seen: set[int]) -> None:
         if not isinstance(node, (dict, list)) or id(node) in seen:
@@ -417,10 +505,7 @@ def _expand(document: _Document, node: Any, seen: frozenset[int]) -> list[_Branc
     seen = seen | {id(node)}
     if document.reference_only(node):
         return _expand(document, document.resolve(node), seen)
-    base = _Branch((node,))
-    if "additionalProperties" in node:
-        base.restrictions = ((base.parts, node["additionalProperties"]),)
-    branches = [base]
+    branches = [_Branch.from_node(node)]
     members = list(node.get("allOf") or [])
     if isinstance(node.get("$ref"), str):
         members.append(document.resolve(node))
@@ -449,10 +534,26 @@ def _expand(document: _Document, node: Any, seen: frozenset[int]) -> list[_Branc
 class _Schema:
     document: _Document
     nodes: tuple[Any, ...]
+    excluded: tuple[tuple[Any, ...], ...] = ()
 
-    def identity(self) -> frozenset[int]:
+    def singleton(self, branch: _Branch) -> _Schema:
+        # With exactly one item, matching another option's item rules forces
+        # the whole array to match it. A longer array could mix different items.
+        excluded = []
+        for other in branch.excluded:
+            if not other.accepts_type("array"):
+                continue
+            minimum, maximum = other.limits("Items")
+            if minimum > 1 or maximum == 0 or other.excluded or other.values() is not None:
+                continue
+            excluded.append(other.item_rules())
+        return replace(self, excluded=tuple(excluded))
+
+    def identity(self) -> _Identity:
         # A bare reference and its target describe the same recursion step.
-        identities = set()
+        identities: set[int | tuple[int, ...]] = {
+            tuple(map(id, rules)) for rules in self.excluded
+        }
         for node in self.nodes:
             visited = set()
             while self.document.reference_only(node) and id(node) not in visited:
@@ -461,7 +562,7 @@ class _Schema:
             identities.add(id(node))
         return frozenset(identities)
 
-    def can_occur(self, memo: dict[frozenset[int], bool]) -> bool:
+    def can_occur(self, memo: dict[_Identity, bool]) -> bool:
         """Check descendants without treating a recursive edge as a contradiction."""
         key = self.identity()
         if key not in memo:
@@ -481,81 +582,222 @@ class _Schema:
     def branches(self) -> list[_Branch]:
         groups = [_expand(self.document, node, frozenset()) for node in self.nodes]
         result = []
+        excluded = tuple(
+            other for rules in self.excluded
+            for other in _Schema(self.document, rules).branches()
+        )
         for parts in product(*groups):
-            branch = _Branch()
+            branch = _Branch(excluded=excluded)
             for part in parts:
                 branch = branch.combine(part)
-            if branch.types() != set() and branch.values() != {}:
+            values = branch.values()
+            if branch.types() == set() or values == {}:
+                continue
+            # Container literals fix the field set or the items and length.
+            # Apply those constraints before checking each option for overlap.
+            if values and any(k[0] in ("object", "array") for k in values):
+                result.extend(branch.combine(self.document.literal(v)) for v in values.values())
+            else:
                 result.append(branch)
         return result
 
 
-def _covers_object(
-    other: _Branch,
-    required: set[str],
-    allowed: set[str] | None,
-    properties: dict[str, _Schema],
-) -> bool:
-    """Can we prove that every such object also matches another oneOf option?"""
-    kinds = other.types()
-    if kinds is not None and "object" not in kinds:
-        return False
-    if other.excluded or not other.required() <= required:
-        return False
-    values = other.values()
-    if values is not None and (allowed != set() or _literal({}) not in values):
-        return False
-    minimum, maximum = other.limits("Properties")
-    if len(required) < minimum:
-        return False
-    if maximum is not None and (allowed is None or len(allowed) > maximum):
-        return False
-    if allowed is None:
-        if other.restrictions or any(p.get("patternProperties") for p in other.parts):
-            return False
-        allowed = other.properties()
-    for name in allowed:
-        for rule in other.rules(name):
-            if rule is False:
-                return False
-            if not rule or rule is True:
-                continue
-            child = properties.get(name)
-            if child is None:
-                return False
-            if any(_literal(rule) == _literal(node) for node in child.nodes):
-                continue
-            if not rule.keys() <= {"const", "enum", "type"}:
-                return False
-            values = child.finite_values()
-            constraint = _Branch((rule,))
-            options = constraint.values()
-            if values is None or options is None or not values.keys() <= options.keys():
-                return False
-    return True
+@dataclass(frozen=True)
+class _ArrayLengths:
+    """Array counts in a branch, less those covered by other oneOf options."""
+
+    minimum: int
+    maximum: int | None
+    excluded: tuple[_ArrayLengths, ...] = ()
+
+    def contains(self, count: int) -> bool:
+        return (
+            self.minimum <= count
+            and (self.maximum is None or count <= self.maximum)
+            and not any(other.contains(count) for other in self.excluded)
+        )
+
+    def allows_at_least(self, minimum: int) -> bool:
+        return self.contains(minimum) or any(
+            n >= minimum and self.contains(n) for n in self.boundaries()
+        )
+
+    def boundaries(self) -> Iterator[int]:
+        # Between successive boundaries the same alternatives apply, even
+        # for unbounded arrays. Empty arrays never exercise an item schema.
+        yield self.minimum
+        if self.maximum is not None:
+            yield self.maximum + 1
+        for other in self.excluded:
+            yield from other.boundaries()
 
 
-def _exclusive_object(
-    branch: _Branch, required: set[str], properties: dict[str, _Schema],
-    allowed: set[str] | None,
-) -> bool:
-    """Remove overlaps, including an option that covers just the empty object."""
-    for other in branch.excluded:
-        if _covers_object(other, required, allowed, properties):
+@dataclass(frozen=True)
+class _Coverage:
+    """Prove that a competing oneOf option also accepts a response shape."""
+
+    document: _Document
+    memo: dict[_Identity, bool] = field(default_factory=dict)
+    seen: frozenset = frozenset()
+
+    def implied_by(self, source: _Schema, rules: tuple[Any, ...]) -> bool:
+        # Identical reference text can refer to different schemas. Resolve
+        # each side in its own document and guard only the current descent.
+        other = _Schema(self.document, rules)
+        pair = (source.identity(), other.identity())
+        if pair[1] <= pair[0] or pair in self.seen:
+            return True
+        nested = replace(self, seen=self.seen | {pair})
+        targets = other.branches()
+        # Use the same feasible fields and counts as the main comparison.
+        # A single conjunct can admit fields that another conjunct forbids.
+        return all(
+            any(nested.covers_shape(target, shape) for target in targets)
+            for shape in _shapes(source, provider=True, memo=self.memo, seen=nested.seen)
+        )
+
+    def covers_shape(self, target: _Branch, shape: _Shape) -> bool:
+        """A nested choice must accept the source and exclude its siblings."""
+        supported = {
+            "type", "nullable", "const", "enum", "allOf", "oneOf", "required", "properties",
+            "minProperties", "maxProperties", "additionalProperties", "unevaluatedProperties",
+            "patternProperties", "items", "minItems", "maxItems", "$ref", "$id", "$anchor",
+            "$defs", "title", "description", "default", "example", "examples", "deprecated",
+        }
+        if any(part.keys() - supported for part in target.parts):
             return False
-        # If omitting a field forces a second match, that field is mandatory
-        # in every exclusive instance. The converse makes it unavailable.
-        candidates = set(properties) if allowed is None else allowed
-        for name in sorted(candidates - required):
-            if allowed is not None and _covers_object(
-                other, required, allowed - {name}, properties,
+        kind = shape.kind
+        if not target.accepts_type(kind):
+            return False
+        value = shape.value
+        if kind == "object" and shape.allowed == set():
+            value = _literal({})
+        elif kind == "array" and not shape.lengths.allows_at_least(1):
+            value = _literal([])
+        elif kind == "null":
+            value = _literal(None)
+        options = target.values()
+        if options is not None and value not in options:
+            return False
+        if kind != "object":
+            for sibling in target.excluded:
+                if kind is not None and not sibling.accepts_type(kind):
+                    if kind != "number" or not sibling.accepts_type("integer"):
+                        continue
+                options = sibling.values()
+                if value is None or options is None or value in options:
+                    return False
+        if kind in (None, "object") and shape.object_possible:
+            if not self.covers_object(
+                target, shape.required, shape.allowed, shape.properties,
+                shape.branch.limits("Properties"),
             ):
-                required.add(name)
-            elif _covers_object(other, required | {name}, allowed, properties):
-                properties.pop(name, None)
-                if allowed is not None:
-                    allowed.remove(name)
-    return True
+                return False
+        if kind in (None, "array"):
+            lower, upper = shape.lengths.minimum, shape.lengths.maximum
+            minimum, maximum = target.limits("Items")
+            if lower < minimum or (maximum is not None and (upper is None or upper > maximum)):
+                return False
+            rules = target.item_rules()
+            if rules and shape.items:
+                return self.implied_by(shape.items, rules)
+        return True
+
+    def covers_object(
+        self,
+        other: _Branch,
+        required: set[str],
+        allowed: set[str] | None,
+        properties: dict[str, _Schema],
+        limits: tuple[int, int | None],
+    ) -> bool:
+        """Can we prove that every such object also matches another oneOf option?"""
+        if not other.accepts_type("object"):
+            return False
+        lower, upper = limits
+        lower = max(lower, len(required))
+        if allowed is not None:
+            upper = len(allowed) if upper is None else min(upper, len(allowed))
+            if lower == len(allowed):
+                required = allowed
+        if upper == len(required):
+            allowed = required
+        if not other.required() <= required:
+            return False
+        # A nested oneOf option is exclusive only if its siblings cannot match.
+        for sibling in other.excluded:
+            if not sibling.accepts_type("object"):
+                continue
+            if allowed is not None and not sibling.required() <= allowed:
+                continue
+            low, high = sibling.limits("Properties")
+            if (upper is None or low <= upper) and (high is None or high >= lower):
+                return False
+        values = other.values()
+        if values is not None and (allowed != set() or _literal({}) not in values):
+            return False
+        minimum, maximum = other.limits("Properties")
+        if lower < minimum:
+            return False
+        if maximum is not None and (upper is None or upper > maximum):
+            return False
+        if allowed is None:
+            if other.restrictions or any(p.get("patternProperties") for p in other.parts):
+                return False
+            allowed = other.properties()
+        for name in allowed:
+            rules = tuple(r for r in other.rules(name) if r is not True and r != {})
+            if rules and (
+                name not in properties or not self.implied_by(properties[name], rules)
+            ):
+                return False
+        return True
+
+    def exclusive_object(
+        self,
+        branch: _Branch, required: set[str], properties: dict[str, _Schema],
+        allowed: set[str] | None,
+    ) -> bool:
+        """Remove overlaps, including an option that covers just the empty object."""
+        limits = branch.limits("Properties")
+        for other in branch.excluded:
+            if self.covers_object(other, required, allowed, properties, limits):
+                return False
+            # If omitting a field forces a second match, that field is mandatory
+            # in every exclusive instance. The converse makes it unavailable.
+            candidates = set(properties) if allowed is None else allowed
+            for name in sorted(candidates - required):
+                if allowed is not None and self.covers_object(
+                    other, required, allowed - {name}, properties, limits,
+                ):
+                    required.add(name)
+                elif self.covers_object(other, required | {name}, allowed, properties, limits):
+                    properties.pop(name, None)
+                    if allowed is not None:
+                        allowed.remove(name)
+        return True
+
+    def array_lengths(
+        self, branch: _Branch, items: _Schema, value: tuple | None,
+    ) -> _ArrayLengths:
+        minimum, maximum = branch.limits("Items")
+        excluded = []
+        for other in branch.excluded:
+            if not other.accepts_type("array"):
+                continue
+            lengths = self.array_lengths(other, items, value)
+            options = other.values()
+            if options is not None and value not in options:
+                if _literal([]) not in options:
+                    continue
+                lengths = replace(lengths, maximum=0)
+            # Different item constraints can distinguish nonempty arrays of
+            # the same length. Every item constraint accepts the empty array.
+            rules = other.item_rules()
+            if rules and not self.implied_by(items, rules):
+                lengths = replace(lengths, maximum=0)
+            excluded.append(lengths)
+        return _ArrayLengths(minimum, maximum, tuple(excluded))
 
 
 @dataclass
@@ -567,6 +809,36 @@ class _Shape:
     value: tuple | None
     branch: _Branch
     allowed: set[str] | None
+    object_possible: bool
+    lengths: _ArrayLengths
+
+    def alternatives(
+        self, choices: list[_Shape], kind: str | None, coverage: _Coverage,
+    ) -> Iterator[list[tuple[_Shape, bool]]]:
+        """Group applicable alternatives, marking overlaps for successful matches."""
+        if kind == "object":
+            if self.object_possible:
+                yield [(c, self.overlaps(c, coverage)) for c in choices if c.object_possible]
+            return
+        arrays = [c for c in choices if c.kind in (None, "array")]
+        if kind != "array" or not self.items or not any(c.branch.excluded for c in arrays):
+            yield [(c, False) for c in choices]
+            return
+        # The provider's own item constraints can also force a second match.
+        candidates = [
+            (c, coverage.array_lengths(c.branch, self.items, self.value))
+            for c in arrays
+        ]
+        counts = {1, *self.lengths.boundaries()}
+        for choice, limits in candidates:
+            counts.update(choice.lengths.boundaries())
+            counts.update(limits.boundaries())
+        for count in sorted(counts):
+            if count and self.lengths.contains(count):
+                yield [
+                    (c, not limits.contains(count)) for c, limits in candidates
+                    if c.lengths.contains(count)
+                ]
 
     def offers(self, choices: list[_Shape]) -> Iterator[_Shape]:
         """Different values of a discriminator may select different client branches."""
@@ -592,9 +864,10 @@ class _Shape:
         for combo in product(*variants.values()):
             yield replace(self, properties=self.properties | dict(zip(variants, combo)))
 
-    def overlaps(self, wanted: _Shape) -> bool:
+    def overlaps(self, wanted: _Shape, coverage: _Coverage) -> bool:
+        limits = self.branch.limits("Properties")
         return any(
-            _covers_object(other, self.required, self.allowed, self.properties)
+            coverage.covers_object(other, self.required, self.allowed, self.properties, limits)
             for other in wanted.branch.excluded
         )
 
@@ -603,11 +876,13 @@ def _shapes(
     schema: _Schema,
     *,
     provider: bool = False,
-    memo: dict[frozenset[int], bool] | None = None,
+    memo: dict[_Identity, bool] | None = None,
+    seen: frozenset = frozenset(),
 ) -> list[_Shape]:
     checking_child = memo is not None
     if memo is None:
         memo = {}
+    coverage = _Coverage(schema.document, memo, seen)
     shapes = []
     blocked = []
     for branch in schema.branches():
@@ -633,19 +908,16 @@ def _shapes(
         if maximum == 0:
             properties.clear()
         if branch.excluded and possible:
-            possible = _exclusive_object(branch, required, properties, allowed)
+            possible = coverage.exclusive_object(branch, required, properties, allowed)
         # Exclusivity can remove names or make optional names mandatory.
         # Only a closed object has a finite set of available property names.
         if maximum is not None and max(minimum, len(required)) > maximum:
             possible = False
         if allowed is not None and minimum > len(allowed):
             possible = False
-        nodes = tuple(p["items"] for p in branch.parts if "items" in p)
-        items = _Schema(schema.document, nodes) if nodes or provider else None
+        nodes = branch.item_rules()
+        item_schema = _Schema(schema.document, nodes)
         min_items, max_items = branch.limits("Items")
-        array_possible = max_items is None or min_items <= max_items
-        if min_items and items and not items.can_occur(memo):
-            array_possible = False
         kinds = branch.types()
         values = branch.values()
         variants: list[tuple[str | None, tuple | None]] = []
@@ -669,17 +941,43 @@ def _shapes(
                 variants.append((kind, key))
         elif kinds:
             variants.extend((kind, None) for kind in sorted(kinds))
+        elif any(other.covers_scalars() for other in branch.excluded):
+            # Two untyped structural alternatives both accept scalars. Only
+            # objects and arrays can distinguish them, independently of each other.
+            variants.extend([("object", None), ("array", None)])
         else:
             variants.append((None, None))
         for kind, value in variants:
-            # Without a type, a child can still be a scalar even when its
-            # object or array constraints are contradictory.
-            check_object = kind == "object" or (kind is None and not checking_child)
-            shape = _Shape(
-                kind, required, properties, None if max_items == 0 else items,
-                value, branch, allowed,
+            if kind not in (None, "object", "array") and any(
+                other.covers_scalars(kind, value) for other in branch.excluded
+            ):
+                continue
+            lengths = (
+                coverage.array_lengths(branch, item_schema, value)
+                if kind in (None, "array") else _ArrayLengths(0, 0)
             )
-            if (check_object and not possible) or (kind == "array" and not array_possible):
+            items = item_schema
+            nonempty = lengths.allows_at_least(1)
+            if branch.excluded and nonempty and not lengths.allows_at_least(2):
+                items = items.singleton(branch)
+            if nonempty and value is not None:
+                # Every element of a fixed array must satisfy its item rules.
+                admitted = {s.value for s in _shapes(items, memo=memo, seen=seen)}
+                nonempty = admitted.issuperset(value[1])
+            elif nonempty and (nodes or items.excluded):
+                nonempty = items.can_occur(memo)
+            if not nonempty:
+                lengths = replace(lengths, maximum=0)
+            array_possible = lengths.contains(0) or nonempty
+            compare_items = (provider or bool(nodes)) and (
+                nonempty or (not array_possible and not branch.excluded)
+            )
+            shape = _Shape(
+                kind, required, properties, items if compare_items else None, value, branch,
+                allowed, object_possible=kind is not None or possible or not branch.excluded,
+                lengths=lengths,
+            )
+            if (kind == "object" and not possible) or (kind == "array" and not array_possible):
                 # Preserve diagnostics for a sole contradictory declaration.
                 # It cannot witness a child value or a oneOf alternative.
                 if not checking_child and not branch.excluded:
@@ -708,6 +1006,7 @@ def _compare_schemas(
         return failure
     seen = seen | {pair}
     choices = _shapes(expected)
+    coverage = _Coverage(expected.document)
     kinds = {k for k in ("object", "array") if any(c.kind == k for c in choices)}
     for choice in choices:
         if choice.kind is None:
@@ -721,16 +1020,20 @@ def _compare_schemas(
     for offered in (variant for shape in offers for variant in shape.offers(choices)):
         # An untyped provider still needs to cover object/array requirements.
         # A null alternative cannot satisfy the object part of a union.
-        if offered.kind is None and kinds:
-            for kind in sorted(kinds):
-                failure.update(_match_shape(choices, offered, kind, prefix, seen))
-        else:
-            failure.update(_match_shape(choices, offered, offered.kind, prefix, seen))
+        offered_kinds = sorted(kinds) if offered.kind is None and kinds else [offered.kind]
+        for kind in offered_kinds:
+            for group in offered.alternatives(choices, kind, coverage):
+                if not group and choices:
+                    failure.update(_Failure(
+                        mismatch="No exclusive oneOf alternative accepts the response",
+                    ))
+                else:
+                    failure.update(_match_shape(group, offered, kind, prefix, seen))
     return failure
 
 
 def _match_shape(
-    choices: list[_Shape],
+    choices: list[tuple[_Shape, bool]],
     offered: _Shape,
     kind: str | None,
     prefix: str,
@@ -738,7 +1041,7 @@ def _match_shape(
 ) -> _Failure:
     attempts = []
     ambiguous = False
-    for wanted in choices:
+    for wanted, overlaps in choices:
         if wanted.kind and kind and wanted.kind != kind:
             # An integral literal is also a number. Keep the original mismatch
             # when both contracts explicitly declare different numeric types.
@@ -768,7 +1071,7 @@ def _match_shape(
                 wanted.items, offered.items, prefix + "[]", seen,
             ))
         if not attempt:
-            if kind == "object" and offered.overlaps(wanted):
+            if overlaps:
                 ambiguous = True
                 continue
             return attempt
@@ -780,7 +1083,7 @@ def _match_shape(
         if not choices:
             return _Failure()
         return _Failure(mismatch=(
-            f"Type mismatch: expected '{choices[0].kind}', got '{kind}'"
+            f"Type mismatch: expected '{choices[0][0].kind}', got '{kind}'"
         ))
 
     # Prefer applicable alternatives over ones with incompatible child types.

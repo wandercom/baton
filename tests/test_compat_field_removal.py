@@ -219,6 +219,38 @@ def test_property_limits_after_combining_alternatives(tmp_path: Path, alternativ
     _assert_report(_read(tmp_path, _spec(actual), c=client), {})
 
 
+@pytest.mark.parametrize("schema, restored", [
+    (_closed(id={}), {"oneOf": [{"minProperties": 1}, {"maxProperties": 0}]}),
+    (_closed(id={}, kind={"const": "A"}), {"properties": {"kind": STRING}}),
+    ({**_closed(id={}, kind={"const": "A"}), "minProperties": 1}, _requires(kind=STRING)),
+    ({**_closed(id={}, tag={}, kind={}), "minProperties": 2}, {"minProperties": 2}),
+])
+def test_only_objects_without_id_match_both_options(tmp_path: Path, schema, restored):
+    client = _spec({"type": "object", "required": ["id"]})
+    without_id = {"properties": {"id": False}}
+    actual = {**schema, "oneOf": [without_id, restored]}
+    covered = _read(tmp_path, _spec(actual), c=client)
+    actual["oneOf"] = [without_id, {"required": ["id"]}]
+    removed = _read(tmp_path, _spec(actual), c=client)
+
+    _assert_report(covered, {})
+    _assert_report(removed, {("c", "GET", "/x"): {"id"}})
+
+
+@pytest.mark.parametrize("empty", [{"const": {}}, {"enum": [{}]}])
+def test_literal_empty_object_cannot_witness_two_options(tmp_path: Path, empty):
+    client = _spec({"type": "object", "required": ["id"]})
+    actual = {**_closed(id={}, kind={}, tag={}), "maxProperties": 1}
+    first = {"properties": {"id": {}}, "additionalProperties": False}
+    actual["oneOf"] = [first, empty]
+    covered = _read(tmp_path, _spec(actual), c=client)
+    actual["oneOf"] = [first, {"enum": [{}, {"kind": "A"}]}]
+    removed = _read(tmp_path, _spec(actual), c=client)
+
+    _assert_report(covered, {})
+    _assert_report(removed, {("c", "GET", "/x"): {"id"}})
+
+
 @pytest.mark.parametrize("alternative", [
     {"const": {}},
     {"enum": [{}]},
@@ -404,6 +436,70 @@ paths:
     _assert_report(restored, {})
 
 
+def _read_yaml(tmp_path: Path, client, actual):
+    def document(schema):
+        return f"""openapi: 3.1.0
+x-names: &names [on, 17, 2026-04-05]
+x-fields: &fields {{on: {{}}, 17: {{}}, 2026-04-05: {{}}}}
+x-null: &nil null
+paths:
+  /x:
+    get:
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {schema}
+"""
+
+    (tmp_path / "c.yaml").write_text(document(client))
+    (tmp_path / "p.yml").write_text(document(actual))
+    provider = ServiceManifest(name="p", api_spec="p.yml")
+    return check_compatibility(provider, [_client("c", suffix=".yaml")], tmp_path)
+
+
+def test_yaml_aliased_field_names_keep_their_spelling(tmp_path: Path):
+    client = "{type: object, required: *names, properties: *fields}"
+
+    def read(fields):
+        return _read_yaml(tmp_path, client, "{type: object, properties: " + fields + "}")
+
+    _assert_report(read("*fields"), {})
+    _assert_report(read("{}"), {("c", "GET", "/x"): {"on", "17", "2026-04-05"}})
+    _assert_report(read('{"on": {}, "17": {}, "2026-04-05": {}}'), {})
+
+
+def test_yaml_alias_used_as_both_name_and_constraint(tmp_path: Path):
+    client = "{type: [object, null], required: [id]}"
+    schema = (
+        "{type: object, properties: {&flag false: {}}, required: [*flag], "
+        "additionalProperties: *flag, allOf: [{properties: {id: {}}}]}"
+    )
+    _assert_report(_read_yaml(tmp_path, client, schema), {("c", "GET", "/x"): {"id"}})
+    _assert_report(_read_yaml(tmp_path, client, "{type: *nil}"), {})
+
+
+def test_yaml_recursive_alias_under_literal_properties_name(tmp_path: Path):
+    client = "&row {type: object, required: [id], properties: {properties: *row}}"
+    missing = "&row {type: object, properties: {properties: *row}}"
+    restored = "&row {type: object, properties: {properties: *row, id: {}}}"
+    _assert_report(_read_yaml(tmp_path, client, missing), {("c", "GET", "/x"): {"id"}})
+    _assert_report(_read_yaml(tmp_path, client, restored), {})
+
+
+@pytest.mark.parametrize("constraint", ["const: [ROW]", "enum: [[ROW]]"])
+def test_yaml_literal_array_keeps_item_field_names(tmp_path: Path, constraint):
+    client = "{type: array, items: {type: object, required: *names}}"
+    schema = "{type: array, " + constraint + "}"
+    intact = schema.replace("ROW", "{on: 1, 17: 2, 2026-04-05: 3}")
+    removed = schema.replace("ROW", "{on: 1}")
+    _assert_report(_read_yaml(tmp_path, client, intact), {})
+    _assert_report(_read_yaml(tmp_path, client, removed), {
+        ("c", "GET", "/x"): {"[].17", "[].2026-04-05"},
+    })
+
+
 def _write_routes(path, fields, client=False):
     paths = {}
     schemas = {}
@@ -579,6 +675,328 @@ def test_omitted_items_still_allow_objects(tmp_path: Path):
     _assert_report(removed, {("c", "GET", "/x"): {"[].id"}})
     _assert_report(empty, {})
     _assert_report(restored, {})
+
+
+@pytest.mark.parametrize("typed", [True, False])
+def test_oneof_array_lengths_preserve_item_requirements(tmp_path: Path, typed):
+    client = _spec({"type": "array", "items": {"type": "object", "required": ["id"]}})
+    actual = {"items": _closed(), "oneOf": [{"maxItems": 0}, {"minItems": 1}]}
+    if typed:
+        actual["type"] = "array"
+    removed = _read(tmp_path, _spec(actual), c=client)
+    restored = _read(tmp_path, _spec({**actual, "items": _closed(id=STRING)}), c=client)
+
+    _assert_report(removed, {("c", "GET", "/x"): {"[].id"}})
+    _assert_report(restored, {})
+
+
+@pytest.mark.parametrize("version, types", [
+    ("3.0.3", {"type": "array", "nullable": True}),
+    ("3.1.0", {"type": ["array", "null"]}),
+])
+def test_null_must_match_exactly_one_array_alternative(tmp_path: Path, version, types):
+    expected = {"type": "array", "items": {"type": "object", "required": ["id"]}}
+    client = _spec(expected, version=version)
+    actual = {**types, "items": _closed(id=STRING), "oneOf": [{"maxItems": 0}, {"minItems": 1}]}
+    intact = _read(tmp_path, _spec(actual, version=version), c=client)
+    actual["items"] = _closed()
+    removed = _read(tmp_path, _spec(actual, version=version), c=client)
+    nullable = _read(
+        tmp_path, _spec({**types, "items": _closed(id=STRING)}, version=version), c=client,
+    )
+
+    _assert_report(intact, {})
+    _assert_report(removed, {("c", "GET", "/x"): {"[].id"}})
+    assert not nullable.compatible
+    issue, = nullable.issues
+    assert issue.detail == "Type mismatch: expected 'array', got 'null'"
+
+
+@pytest.mark.parametrize("literal", [
+    {"const": [{"id": 0}]},
+    {"enum": [[{"id": 1}], [{"id": False}, {"id": None}]]},
+])
+def test_literal_array_alternatives_supply_their_item_fields(tmp_path: Path, literal):
+    client = _spec({"type": "array", "items": {"type": "object", "required": ["id"]}})
+    actual = {"type": "array", "oneOf": [{"maxItems": 0}, literal]}
+    intact = _read(tmp_path, _spec(actual), c=client)
+    actual["oneOf"].append({"const": [{"id": 0}, {}]})
+    removed = _read(tmp_path, _spec(actual), c=client)
+
+    _assert_report(intact, {})
+    _assert_report(removed, {("c", "GET", "/x"): {"[].id"}})
+
+
+@pytest.mark.parametrize("keyword", ["const", "enum"])
+def test_every_literal_item_must_meet_the_branch_constraints(tmp_path: Path, keyword):
+    client = _spec({"type": "array", "items": {"type": "object", "required": ["id"]}})
+
+    def read(literal):
+        actual = {
+            "type": "array",
+            "items": _object(id={}),
+            "oneOf": [
+                {"minItems": 1, "items": {"required": ["id"]}},
+                {"items": _closed(), keyword: literal if keyword == "const" else [literal]},
+            ],
+        }
+        return _read(tmp_path, _spec(actual), c=client)
+
+    _assert_report(read([{"id": "s"}, {}]), {})
+    _assert_report(read([{}, {"id": "s"}]), {})
+    _assert_report(read([{}, {}]), {("c", "GET", "/x"): {"[].id"}})
+
+
+@pytest.mark.parametrize("typed", [True, False])
+def test_empty_client_alternative_cannot_accept_nonempty_array(tmp_path: Path, typed):
+    expected = {
+        "items": {"type": "object", "required": ["id"]},
+        "oneOf": [{"maxItems": 0}, {"minItems": 1}],
+    }
+    if typed:
+        expected["type"] = "array"
+    client = _spec(expected)
+    restored = _read(tmp_path, _spec(_array(_requires(id=STRING))), c=client)
+    removed = _read(tmp_path, _spec(_array(_closed())), c=client)
+    empty = _read(tmp_path, _spec({"type": "array", "maxItems": 0}), c=client)
+
+    _assert_report(restored, {})
+    _assert_report(removed, {("c", "GET", "/x"): {"[].id"}})
+    _assert_report(empty, {})
+
+
+@pytest.mark.parametrize("options, missing", [
+    ([{}, {"minItems": 1}], set()),
+    ([{"minItems": 1}, {"minItems": 2}], {"[].id"}),
+    ([{"maxItems": 0}, {"minItems": 1}, {"minItems": 1}], set()),
+    ([{"minItems": 1}, {"maxItems": 0.0}], {"[].id"}),
+])
+def test_only_exclusive_array_lengths_can_lose_fields(tmp_path: Path, options, missing):
+    client = _spec({"type": "array", "items": _requires(id={})})
+    actual = {"allOf": [{"items": _closed()}, {"oneOf": options}]}
+    report = _read(tmp_path, _spec(actual), c=client)
+    _assert_report(report, {("c", "GET", "/x"): missing} if missing else {})
+
+
+@pytest.mark.parametrize("limit", [1, 10**60])
+def test_array_lengths_select_different_item_requirements(tmp_path: Path, limit):
+    client = _spec({"type": "array", "oneOf": [
+        {"maxItems": limit, "items": _requires(id={})},
+        {"minItems": limit + 1, "items": _requires(tag={})},
+    ]})
+    actual = _array(_closed(id=STRING))
+    short = _read(tmp_path, _spec({**actual, "maxItems": limit}), c=client)
+    unbounded = _read(tmp_path, _spec(actual), c=client)
+
+    _assert_report(short, {})
+    _assert_report(unbounded, {("c", "GET", "/x"): {"[].tag"}})
+
+
+def test_untyped_oneof_distinguishes_item_schemas(tmp_path: Path):
+    client = _spec({"oneOf": [{"items": _requires(id=STRING)}, {"items": STRING}]})
+    valid = _read(tmp_path, _spec(_array(_requires(id=STRING))), c=client)
+    removed = _read(tmp_path, _spec(_array(_closed())), c=client)
+    strings = _read(tmp_path, _spec(_array(STRING)), c=client)
+
+    _assert_report(valid, {})
+    _assert_report(removed, {("c", "GET", "/x"): {"[].id"}})
+    _assert_report(strings, {})
+
+
+@pytest.mark.parametrize("typed", [True, False])
+def test_nested_item_choice_excludes_overlapping_empty_object(tmp_path: Path, typed):
+    client = _spec({"type": "array", "items": {"type": "object", "required": ["id"]}})
+
+    def read(options):
+        actual = {
+            "maxItems": 1,
+            "items": _closed(id={}),
+            "oneOf": [{"items": {"oneOf": options}}, {"items": _closed()}],
+        }
+        if typed:
+            actual["type"] = "array"
+        return _read(tmp_path, _spec(actual), c=client)
+
+    # [{}] matches both outer options only when the inner choice accepts it.
+    _assert_report(read([{"type": "object"}, STRING]), {})
+    for options in ([INTEGER, STRING], [{"type": "object"}, {"type": "object"}]):
+        _assert_report(read(options), {("c", "GET", "/x"): {"[].id"}})
+
+
+@pytest.mark.parametrize("empty, both", [
+    (_closed(), {"oneOf": [{"required": ["id"]}, {"maxProperties": 0}]}),
+    (
+        {"type": "object", "maxProperties": 0},
+        {"oneOf": [{"maxProperties": 0}, {"minProperties": 1}]},
+    ),
+    (
+        {"oneOf": [{"required": ["id"]}, {}]},
+        {"oneOf": [{"maxProperties": 0}, {"minProperties": 1}]},
+    ),
+    (_closed(), {"enum": [{}, {"id": "s"}]}),
+    ({"const": {}}, {"enum": [{}, {"id": "s"}]}),
+])
+def test_item_overlap_uses_combined_object_constraints(tmp_path: Path, empty, both):
+    client = _spec({"type": "array", "items": {"type": "object", "required": ["id"]}})
+
+    def read(choice, maximum=1):
+        actual = {
+            "type": "array",
+            "maxItems": maximum,
+            "items": _closed(id={"const": "s"}),
+            "oneOf": [{"items": choice}, {"items": empty}],
+        }
+        return _read(tmp_path, _spec(actual), c=client)
+
+    _assert_report(read(both), {})
+    _assert_report(read({"required": ["id"]}), {("c", "GET", "/x"): {"[].id"}})
+    # With room for two items, [{}, {"id": "s"}] satisfies only the first choice.
+    _assert_report(read(both, maximum=2), {("c", "GET", "/x"): {"[].id"}})
+
+
+def test_untyped_alternative_can_supply_arrays_but_not_objects(tmp_path: Path):
+    schema = _spec({
+        "properties": {"id": {}},
+        "items": _closed(),
+        "oneOf": [
+            {"type": "object", "required": ["id"]},
+            {"minProperties": 1, "additionalProperties": False},
+        ],
+    })
+    client = _spec({"required": ["id"], "items": _requires(id={})})
+    offered = _read(tmp_path, schema, c=client)
+    removed = _read(tmp_path, _spec(_closed()), c=schema)
+    restored = _read(tmp_path, _spec(_requires(id=STRING)), c=schema)
+
+    _assert_report(offered, {("c", "GET", "/x"): {"[].id"}})
+    _assert_report(removed, {("c", "GET", "/x"): {"id"}})
+    _assert_report(restored, {})
+
+
+@pytest.mark.parametrize("number, boolean", [(0, False), (1, True)])
+def test_oneof_array_items_distinguish_booleans_from_numbers(tmp_path: Path, number, boolean):
+    client = _spec({"type": "array", "oneOf": [
+        {"items": {"const": number}},
+        {"items": {"const": boolean}},
+    ]})
+    for value in (number, boolean):
+        actual = _spec(_array({"const": value}))
+        _assert_report(_read(tmp_path, actual, c=client), {})
+
+
+def test_false_items_only_allow_empty_arrays(tmp_path: Path):
+    client = _spec({"type": "array", "oneOf": [
+        {"items": False},
+        {"minItems": 1, "items": _requires(id={})},
+    ]})
+    removed = _read(tmp_path, _spec(_array(_closed())), c=client)
+    restored = _read(tmp_path, _spec(_array(_requires(id=STRING))), c=client)
+
+    _assert_report(removed, {("c", "GET", "/x"): {"[].id"}})
+    _assert_report(restored, {})
+
+
+@pytest.mark.parametrize("constraint", [_closed(), {"maxProperties": 0}])
+def test_conflicting_item_rules_allow_only_empty_arrays(tmp_path: Path, constraint):
+    client = _spec({"type": "array", "items": {"type": "object", "required": ["id"]}})
+    actual = {
+        "type": "array",
+        "items": _requires(id=STRING),
+        "oneOf": [{"minItems": 2}, {"items": constraint}],
+    }
+    intact = _read(tmp_path, _spec(actual), c=client)
+    removed = _read(tmp_path, _spec({**actual, "items": _closed()}), c=client)
+
+    _assert_report(intact, {})
+    _assert_report(removed, {("c", "GET", "/x"): {"[].id"}})
+
+
+@pytest.mark.parametrize("arrays", [
+    {"type": "array"},
+    {"oneOf": [{"minItems": 1}, {"maxItems": 0}]},
+])
+def test_untyped_option_excluded_for_all_arrays(tmp_path: Path, arrays):
+    client = _spec({"type": "array", "items": {"type": "object", "required": ["id"]}})
+    actual = {"items": _requires(id=STRING), "oneOf": [arrays, {"items": _closed()}]}
+    intact = _read(tmp_path, _spec(actual), c=client)
+    removed = _read(tmp_path, _spec({**actual, "items": _requires(tag=STRING)}), c=client)
+
+    _assert_report(intact, {})
+    _assert_report(removed, {("c", "GET", "/x"): {"[].id"}})
+
+
+def test_same_item_reference_in_different_array_alternatives(tmp_path: Path):
+    client = _spec({"oneOf": [
+        {"type": "array", "items": ITEM},
+        {"type": "array", "items": STRING},
+    ]}, schemas={"Item": _requires(id=STRING)})
+    strings = _read(tmp_path, _linked(STRING), c=client)
+    removed = _read(tmp_path, _linked(_closed()), c=client)
+    objects = _read(tmp_path, _linked(_requires(id=STRING)), c=client)
+
+    _assert_report(strings, {})
+    _assert_report(removed, {("c", "GET", "/x"): {"[].id"}})
+    _assert_report(objects, {})
+
+
+def test_property_reference_uses_its_own_document_for_oneof_overlap(tmp_path: Path):
+    client = _spec({"oneOf": [
+        _requires(kind=ITEM),
+        _requires(kind=STRING, id={}),
+    ]}, schemas={"Item": INTEGER})
+    actual = _spec(_requires(kind=ITEM, id={}), schemas={"Item": STRING})
+    removed = _spec(_requires(kind=ITEM), schemas={"Item": STRING})
+    other = _spec(_requires(kind=ITEM), schemas={"Item": INTEGER})
+
+    _assert_report(_read(tmp_path, actual, c=client), {})
+    _assert_report(_read(tmp_path, removed, c=client), {("c", "GET", "/x"): {"id"}})
+    _assert_report(_read(tmp_path, other, c=client), {})
+
+
+def test_array_cannot_match_two_client_item_rules(tmp_path: Path):
+    client = _spec({"oneOf": [
+        {"type": "array", "items": {"type": "object", "required": ["id"]}},
+        {"type": "array", "items": {"type": "object"}},
+    ]})
+    ambiguous = _read(tmp_path, _spec(_array(_requires(id=STRING))), c=client)
+    unique = _read(tmp_path, _spec(_array(_closed())), c=client)
+
+    assert not ambiguous.compatible
+    issue, = ambiguous.issues
+    assert "oneOf" in issue.detail
+    _assert_report(unique, {})
+
+
+def test_item_removal_keeps_parent_requirement_when_options_overlap(tmp_path: Path):
+    client = _spec({
+        "type": "array",
+        "items": {"type": "object", "required": ["id"]},
+        "oneOf": [{}, {"items": _closed()}],
+    })
+    removed = _read(tmp_path, _spec(_array(_closed())), c=client)
+    restored = _read(tmp_path, _spec(_array(_requires(id=STRING))), c=client)
+
+    _assert_report(removed, {("c", "GET", "/x"): {"[].id"}})
+    _assert_report(restored, {})
+
+
+@pytest.mark.parametrize("tag", [{"const": "A"}, {"type": "string", "minLength": 1}])
+def test_string_length_limits_only_apply_to_strings(tmp_path: Path, tag):
+    strings = _spec({"oneOf": [{"minLength": 1}, {"maxLength": 0}]})
+    _assert_report(_read(tmp_path, _spec(STRING), c=strings), {})
+
+    actual = {
+        **_object(id={}, tag=tag),
+        "required": ["tag"],
+        "oneOf": [
+            {"required": ["id"]},
+            {"properties": {"tag": {"maxLength": 0}}, "additionalProperties": False},
+        ],
+    }
+    client = _spec({"type": "object", "required": ["id"]})
+    _assert_report(_read(tmp_path, _spec(actual), c=client), {})
+    actual["properties"]["tag"] = {"const": ""}
+    _assert_report(_read(tmp_path, _spec(actual), c=client), {("c", "GET", "/x"): {"id"}})
 
 
 @pytest.mark.parametrize("resource", [False, True])
