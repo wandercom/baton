@@ -207,11 +207,15 @@ def _two_collectors(project_dir):
         ServiceLogCollector(project_dir).handler("a", "stderr", message)
 
 
-@pytest.mark.parametrize("placeholder", [False, True])
+@pytest.mark.parametrize("placeholder", [None, "file", "dangling", "loop"])
 def test_cli_waits_for_log_directory(project_dir, monkeypatch, capsys, placeholder):
     baton_path = project_dir / ".baton"
-    if placeholder:
+    if placeholder == "file":
         baton_path.touch()
+    elif placeholder == "dangling":
+        baton_path.symlink_to("missing")
+    elif placeholder == "loop":
+        baton_path.symlink_to(".baton")
 
     def start_collector():
         if placeholder:

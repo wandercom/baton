@@ -8,6 +8,7 @@ fingerprints in log output.
 from __future__ import annotations
 
 import codecs
+import errno
 import json
 import re
 import time
@@ -150,7 +151,9 @@ class ServiceLogCollector:
         # Take the snapshot before the iterator can wait or read ahead.
         try:
             history_size = path.stat().st_size
-        except (FileNotFoundError, NotADirectoryError):
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                raise
             history_size = 0
         return _follow_records(path, history_size, last_n, poll_interval, node, severity)
 
