@@ -11,6 +11,7 @@ import codecs
 import json
 import re
 import time
+from collections import deque
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
@@ -166,37 +167,57 @@ def _follow_records(
         time.sleep(poll_interval)
 
     with open(path) as log_file:
-        # Bound the first read in bytes, but use the same encoding as read_jsonl.
-        # The decoder retains any unfinished character across reads.
+        # Share decoder and line state across chunks and the history boundary.
         decoder = codecs.getincrementaldecoder(log_file.encoding)()
-        pending = ""
+        pending: list[str] = []
         after_cr = False
-        history = True
-        while True:
-            data = log_file.buffer.read(history_size if history else 65536)
-            if not data and not history:
-                time.sleep(poll_interval)
+
+        def read_lines(remaining: int | None) -> Iterator[str]:
+            nonlocal after_cr
+            while remaining is None or remaining > 0:
+                size = 65536 if remaining is None else min(remaining, 65536)
+                data = log_file.buffer.read(size)
+                if not data:
+                    if remaining is not None:
+                        return
+                    time.sleep(poll_interval)
+                    continue
+                if remaining is not None:
+                    remaining -= len(data)
+
+                text = decoder.decode(data)
+                if not text:
+                    continue
+                # A bare CR completes a line even if its LF arrives later.
+                if after_cr and text.startswith("\n"):
+                    text = text[1:]
+                after_cr = text.endswith("\r")
+                lines = re.split(r"\r\n?|\n", text)
+                tail = lines.pop()
+                if lines and pending:
+                    lines[0] = "".join(pending) + lines[0]
+                    pending.clear()
+                if tail:
+                    pending.append(tail)
+                yield from lines
+
+        def selected_lines() -> Iterator[str]:
+            saved = read_lines(history_size)
+            if last_n is None:
+                yield from saved
+            elif last_n < 0:
+                # Match read_jsonl's lines[-last_n:] for negative limits.
+                for index, line in enumerate(saved):
+                    if index >= -last_n:
+                        yield line
+            else:
+                yield from deque(saved, maxlen=min(last_n, history_size))
+            yield from read_lines(None)
+
+        for line in selected_lines():
+            line = line.strip()
+            if not line:
                 continue
-
-            text = decoder.decode(data)
-            # A trailing CR completes a line immediately, even if its LF arrives later.
-            if after_cr and text.startswith("\n"):
-                text = text[1:]
-            after_cr = text.endswith("\r")
-            lines = re.split(r"\r\n?|\n", pending + text)
-            pending = lines.pop()
-
-            if history:
-                history = False
-                if last_n == 0:
-                    continue
-                if last_n is not None:
-                    lines = lines[-last_n:]
-
-            for line in lines:
-                line = line.strip()
-                if not line:
-                    continue
-                record = json.loads(line)
-                if _matches_filters(record, node=node, severity=severity):
-                    yield record
+            record = json.loads(line)
+            if _matches_filters(record, node=node, severity=severity):
+                yield record

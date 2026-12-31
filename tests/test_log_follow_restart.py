@@ -70,7 +70,7 @@ def _cli(project_dir, monkeypatch, capsys, last, actions):
     ]
 
 
-def _append_before_read(monkeypatch, log_path, append):
+def _append_before_read(monkeypatch, log_path, append, read_sizes=None):
     """Allow size checks and seeks, then append just before reading log data."""
     original = builtins.open
     fired = False
@@ -91,6 +91,12 @@ def _append_before_read(monkeypatch, log_path, append):
         def __next__(self):
             before_read()
             return next(self.stream)
+
+        def read(self, size=-1):
+            before_read()
+            if read_sizes is not None:
+                read_sizes.append(size)
+            return self.stream.read(size)
 
         @property
         def buffer(self):
@@ -219,6 +225,27 @@ def test_saved_limit_precedes_node_filter(project_dir, log_path, monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("last_n", [0, 2])
+def test_large_snapshot_reads_in_chunks(project_dir, log_path, monkeypatch, last_n):
+    # Put CR and LF in different chunks, with a saved line on each side.
+    saved = b'{"message": "saved"}\r'
+    with log_path.open("wb") as stream:
+        stream.write(b'{"message": "old"}\n' * 100000)
+        padding = (-(stream.tell() + len(saved))) % 65536
+        stream.write(b" " * padding + saved + b'\n{"message": "recent"}\n')
+
+    read_sizes = []
+    _append_before_read(
+        monkeypatch, log_path, lambda: _two_collectors(project_dir), read_sizes,
+    )
+    expected = ["saved", "recent"] if last_n else []
+    assert _follow(project_dir, monkeypatch, [_idle], last_n=last_n) == [
+        expected + ["first", "second"], [],
+    ]
+    assert read_sizes
+    assert all(0 < size <= 65536 for size in read_sizes)
+
+
 def test_saved_blank_consumes_history_slot(project_dir, log_path, monkeypatch):
     ServiceLogCollector(project_dir).handler("a", "stderr", "older")
     with log_path.open("a") as stream:
@@ -290,7 +317,7 @@ def append_blank_and_after(request, project_dir, log_path, monkeypatch):
     log_path.touch()
 
     def append():
-        with log_path.open("a") as stream:
+        with open(log_path, "a") as stream:
             stream.write("\u00a0\n")
         assert log_path.read_bytes() == blank
         ServiceLogCollector(project_dir).handler("a", "stderr", "after")
