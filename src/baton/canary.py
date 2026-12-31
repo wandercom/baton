@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Protocol
 
 from baton.adapter import Adapter, AdapterMetrics
 from baton.dora import EventType, record_event
-from baton.schemas import RoutingConfig, RoutingStrategy, RoutingTarget
+from baton.schemas import CircuitState, RoutingConfig, RoutingStrategy, RoutingTarget
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +77,31 @@ class CanaryLifecycle(Protocol):
     def set_routing(self, node_name: str, config: RoutingConfig) -> None: ...
 
 
+def _unique_target(routing: RoutingConfig, endpoint: tuple[str, int]) -> RoutingTarget | None:
+    matches = [t for t in routing.targets if (t.host, t.port) == endpoint]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _rollout_endpoints(
+    routing: RoutingConfig | None,
+) -> tuple[tuple[str, int], tuple[str, int]] | None:
+    if routing is None or routing.strategy != RoutingStrategy.CANARY:
+        return None
+
+    canary = next((t for t in routing.targets if t.name == "canary"), None)
+    others = [t for t in routing.targets if t.name != "canary"]
+    stable = next((t for t in others if t.name == "stable"), None)
+    if stable is None and len(others) == 1:
+        stable = others[0]
+    if stable is None or canary is None:
+        return None
+
+    endpoints = (stable.host, stable.port), (canary.host, canary.port)
+    if any(_unique_target(routing, endpoint) is None for endpoint in endpoints):
+        return None
+    return endpoints
+
+
 class CanaryController:
     """Automated canary promotion/rollback controller.
 
@@ -101,6 +127,7 @@ class CanaryController:
         min_requests: int = 20,
     ):
         self._adapter = adapter
+        self._endpoints = _rollout_endpoints(adapter.routing)
         self._node_name = node_name
         self._lifecycle = lifecycle
         self._project_dir = project_dir
@@ -139,8 +166,20 @@ class CanaryController:
     def stop(self) -> None:
         self._running = False
 
+    def _refresh_adapter(self) -> bool:
+        # Applying a topology change can replace even an unchanged node.
+        adapters = getattr(self._lifecycle, "adapters", None)
+        if isinstance(adapters, Mapping):
+            adapter = adapters.get(self._node_name)
+            if adapter is None:
+                return False
+            self._adapter = adapter
+        return True
+
     def _evaluate(self) -> None:
         """Compare canary vs stable metrics. Promote or rollback."""
+        if not self._refresh_adapter():
+            return
         target_metrics = self._adapter.target_metrics
         canary_m = target_metrics.get("canary")
         stable_m = target_metrics.get("stable")
@@ -257,7 +296,8 @@ class CanaryController:
                 ),
             ],
         )
-        self._lifecycle.set_routing(self._node_name, config)
+        if not self._write_routing(routing, config):
+            return
         logger.info(f"[{self._node_name}] Canary promoted to {next_weight}%")
         if self._project_dir:
             record_event(
@@ -271,65 +311,66 @@ class CanaryController:
 
     def _rollback(self) -> None:
         """Revert to 100% stable traffic."""
+        self._running = False
+        self._outcome = ""
+        if not self._refresh_adapter():
+            return
         routing = self._adapter.routing
-        if routing is None:
-            self._outcome = "rolled_back"
-            self._running = False
-            if self._project_dir:
-                record_event(
-                    self._project_dir, EventType.CANARY_ROLLBACK, self._node_name,
-                    detail="rolled back (no routing config)",
-                )
+        if routing is None or routing.locked or routing.strategy != RoutingStrategy.CANARY:
             return
 
-        stable_target = None
-        canary_target = None
-        for t in routing.targets:
-            if t.name == "stable":
-                stable_target = t
-            elif t.name == "canary":
-                canary_target = t
-
-        if stable_target is None:
+        # Preserve the canary-only contract without claiming a routing write.
+        if len(routing.targets) == 1 and routing.targets[0].name == "canary":
             logger.error(f"[{self._node_name}] No stable target found for rollback")
             self._outcome = "rolled_back"
-            self._running = False
-            if self._project_dir:
-                record_event(
-                    self._project_dir, EventType.CANARY_ROLLBACK, self._node_name,
-                    detail="rolled back (no stable target)",
-                )
             return
 
-        # Set 100% stable, 0% canary
-        targets = [
-            RoutingTarget(
-                name="stable",
-                host=stable_target.host,
-                port=stable_target.port,
-                weight=100,
-            ),
-        ]
-        if canary_target is not None:
-            targets.append(
-                RoutingTarget(
-                    name="canary",
-                    host=canary_target.host,
-                    port=canary_target.port,
-                    weight=0,
-                ),
-            )
+        if self._endpoints is None:
+            return
+        stable = _unique_target(routing, self._endpoints[0])
+        canary = _unique_target(routing, self._endpoints[1])
+        if stable is None or canary is None or canary.name != "canary":
+            return
 
         config = RoutingConfig(
             strategy=RoutingStrategy.CANARY,
-            targets=targets,
+            targets=[
+                stable.model_copy(update={"weight": 100}),
+                canary.model_copy(update={"weight": 0}),
+            ],
         )
-        self._lifecycle.set_routing(self._node_name, config)
+        if not self._write_routing(routing, config):
+            return
         logger.info(f"[{self._node_name}] Canary rolled back to 100% stable")
         self._outcome = "rolled_back"
-        self._running = False
         if self._project_dir:
             record_event(
                 self._project_dir, EventType.CANARY_ROLLBACK, self._node_name,
                 detail="rolled back to 100% stable",
             )
+
+    def _write_routing(self, routing: RoutingConfig, config: RoutingConfig) -> bool:
+        if routing.locked:
+            return False
+
+        # The lifecycle replaces the sample window and updates state before saving.
+        metrics = self._adapter.target_metrics
+        state = getattr(self._lifecycle, "state", None)
+        snapshot = None
+        if isinstance(state, CircuitState):
+            entry = state.adapters.get(self._node_name)
+            if entry is not None:
+                snapshot = (state, entry, entry.routing_config, state.updated_at)
+        try:
+            self._lifecycle.set_routing(self._node_name, config)
+        except (RuntimeError, ValueError, OSError):
+            if self._adapter.routing is config:
+                self._adapter.set_routing(routing)
+                self._adapter._target_metrics.update(metrics)
+                if snapshot is not None:
+                    state, entry, previous, updated_at = snapshot
+                    entry.routing_config = previous
+                    state.updated_at = updated_at
+            logger.exception(f"[{self._node_name}] Failed to update canary routing")
+            return False
+        return True
