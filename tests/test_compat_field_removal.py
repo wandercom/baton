@@ -159,6 +159,7 @@ def test_matching_alternatives_in_separate_documents(tmp_path: Path, field: str)
         assert (issue.consumer, issue.provider, issue.method, issue.path, issue.severity) == (
             "c", "p", "GET", "/x", "error",
         )
+        assert _paths(issue.detail) == ["[].id", "[].other"]
 
 
 def test_all_of_combines_typeless_requirements_and_declarations(tmp_path: Path):
@@ -419,3 +420,122 @@ def test_independent_reads_and_recovery(tmp_path: Path):
         _assert_report(report, errors)
     for report in fresh:
         _assert_report(report, {})
+
+
+def test_yaml_boolean_closes_object(tmp_path: Path):
+    _write(tmp_path, "c", {"/x": _requires("id")})
+    schema = {"additionalProperties": False, "allOf": [_object("id")]}
+    _write(tmp_path, "p", {"/x": schema})
+    raw = (tmp_path / "p.json").read_text()
+    (tmp_path / "p.yaml").write_text(raw.replace("false", "FALSE"))
+    provider = ServiceManifest(name="p", api_spec="p.yaml")
+    report = check_compatibility(provider, [_client("c")], tmp_path)
+    _assert_report(report, {("c", "GET", "/x"): ["id"]})
+
+
+@pytest.mark.parametrize("keyword", ["const", "enum"])
+def test_tag_selects_required_fields(tmp_path: Path, keyword: str):
+    def tagged(tag: str, *fields: str) -> dict:
+        schema = _requires("kind", *fields)
+        schema["properties"]["kind"] = {keyword: [tag] if keyword == "enum" else tag}
+        return schema
+
+    client = {"oneOf": [tagged("retail", "id"), tagged("wholesale")]}
+    _write(tmp_path, "c", {"/x": client})
+    _write(tmp_path, "p", {"/x": tagged("retail")})
+    _assert_report(_check(tmp_path, "c"), {("c", "GET", "/x"): ["id"]})
+
+
+def test_untyped_provider_can_return_objects_and_arrays(tmp_path: Path):
+    client = {"oneOf": [_requires("id"), _array(_requires("code"))]}
+    _write(tmp_path, "c", {"/x": client})
+    _write(tmp_path, "p", {"/x": {"properties": {}, "items": _object("code")}})
+    _assert_report(_check(tmp_path, "c"), {("c", "GET", "/x"): ["id"]})
+
+
+def test_encoded_item_pointer(tmp_path: Path):
+    ref = {"$ref": "#/components/schemas/%49tem"}
+    _write(tmp_path, "c", {"/x": _array(ref)}, _requires("id"))
+    _write(tmp_path, "p", {"/x": _array(_object())})
+    _assert_report(_check(tmp_path, "c"), {("c", "GET", "/x"): ["[].id"]})
+
+
+def test_unconstrained_boolean_item(tmp_path: Path):
+    _write(tmp_path, "c", {"/x": _array(_requires("id"))})
+    _write(tmp_path, "p", {"/x": {"type": "array", "minItems": 1, "items": True}})
+    _assert_report(_check(tmp_path, "c"), {("c", "GET", "/x"): ["[].id"]})
+
+
+def test_reference_siblings_in_openapi_30(tmp_path: Path):
+    provider = {"oneOf": [{**_ITEM, "type": "object"}, _object("id")]}
+    _write(tmp_path, "p", {"/x": provider}, _STRING, "3.0.3")
+    _write(tmp_path, "c", {"/x": _requires("id")}, version="3.0.3")
+    issue, = _check(tmp_path, "c").issues
+    assert "Type mismatch" in issue.detail and "string" in issue.detail
+
+
+def test_integer_intersects_number(tmp_path: Path):
+    provider = {"allOf": [{"type": "number"}, {"type": "integer"}]}
+    _write(tmp_path, "p", {"/x": provider})
+    _write(tmp_path, "c", {"/x": _STRING})
+    issue, = _check(tmp_path, "c").issues
+    assert "Type mismatch" in issue.detail and "integer" in issue.detail
+
+
+@pytest.mark.parametrize(
+    "branch",
+    [
+        {**_object(), "additionalProperties": False, "required": ["other"]},
+        {**_object(), "additionalProperties": False},
+    ],
+)
+def test_unreachable_provider_alternative(tmp_path: Path, branch: dict):
+    _write(tmp_path, "c", {"/x": _requires("id")})
+    _write(tmp_path, "p", {"/x": {"oneOf": [branch, _object("id")]}})
+    _assert_report(_check(tmp_path, "c"), {})
+
+
+@pytest.mark.parametrize(
+    "constraint",
+    [
+        {"unevaluatedProperties": False, "allOf": [{"additionalProperties": True}]},
+        {"additionalProperties": False, "patternProperties": {"^i": _STRING}},
+    ],
+)
+def test_evaluated_keys_across_members(tmp_path: Path, constraint: dict):
+    provider = {"allOf": [constraint, _object("id")]}
+    _write(tmp_path, "c", {"/x": _requires("id")})
+    _write(tmp_path, "p", {"/x": provider})
+    _assert_report(_check(tmp_path, "c"), {})
+
+
+def test_forbidden_consumer_child(tmp_path: Path):
+    child = {"properties": {"legacy": _requires("x")}}
+    client = {"additionalProperties": False, "allOf": [child]}
+    _write(tmp_path, "c", {"/x": client})
+    _write(tmp_path, "p", {"/x": {"properties": {"legacy": _object()}}})
+    _assert_report(_check(tmp_path, "c"), {})
+
+
+def test_type_error_and_missing_field_share_issue(tmp_path: Path):
+    _write(tmp_path, "c", {"/x": _requires("id", "label")})
+    _write(tmp_path, "p", {"/x": {"properties": {"label": {"type": "integer"}}}})
+    issue, = _check(tmp_path, "c").issues
+    assert "Type mismatch" in issue.detail and "integer" in issue.detail
+    assert "Missing required properties: {'id'}" in issue.detail
+
+
+def test_each_provider_tag_can_match_a_different_branch(tmp_path: Path):
+    retail = _requires("kind", "id")
+    retail["properties"]["kind"] = {"const": "retail"}
+    wholesale = _requires("kind", "code")
+    wholesale["properties"]["kind"] = {"const": "wholesale"}
+    _write(tmp_path, "c", {"/x": {"oneOf": [retail, wholesale]}})
+    for fields, expected in [
+        (("id", "code"), {}),
+        (("code",), {("c", "GET", "/x"): ["id"]}),
+    ]:
+        provider = _requires("kind", *fields)
+        provider["properties"]["kind"] = {"enum": ["retail", "wholesale"]}
+        _write(tmp_path, "p", {"/x": provider})
+        _assert_report(_check(tmp_path, "c"), expected)

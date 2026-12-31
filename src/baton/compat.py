@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+from urllib.parse import unquote
 
 import yaml
 
@@ -78,7 +80,8 @@ def check_compatibility(
         detail = diff.error
         if diff.missing:
             fields = ", ".join(repr(path_name) for path_name in sorted(diff.missing))
-            detail = f"Missing required properties: {{{fields}}}"
+            missing = f"Missing required properties: {{{fields}}}"
+            detail = f"{missing}. {detail}" if detail else missing
         report.add(CompatIssue(
             consumer=name, provider=provider.name,
             path=path, method=method, severity="error", detail=detail,
@@ -87,12 +90,18 @@ def check_compatibility(
 
 
 class _ContractLoader(yaml.SafeLoader):
-    """Keep YAML merge handling but preserve scalar spelling in contracts."""
+    """Preserve field spelling while constructing typed schema values."""
 
-    def construct_object(self, node: yaml.Node, deep: bool = False) -> Any:
-        if isinstance(node, yaml.ScalarNode):
-            return node.value
-        return super().construct_object(node, deep=deep)
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        self.flatten_mapping(node)
+        result = {}
+        for key, value in node.value:
+            name = self.construct_scalar(key)
+            if name == "required" and isinstance(value, yaml.SequenceNode):
+                result[name] = [self.construct_scalar(item) for item in value.value]
+            else:
+                result[name] = self.construct_object(value, deep=deep)
+        return result
 
 
 def _load_api_paths(
@@ -131,7 +140,7 @@ def _extract_response_schema(operation: dict, document: dict) -> _Schema | None:
     success = responses.get("200") or responses.get("201") or {}
     content = success.get("content", {}).get("application/json", {})
     schema = content.get("schema")
-    return _Schema([schema], document) if isinstance(schema, dict) else None
+    return _Schema([schema], document) if isinstance(schema, (dict, bool)) else None
 
 
 def _compare_paths(
@@ -162,47 +171,83 @@ def _compare_paths(
                 differences.setdefault(key, _Difference()).include(diff)
 
 
+@dataclass(frozen=True)
+class _Keys:
+    """Names evaluated within the scope of a single closure keyword."""
+
+    names: frozenset[str]
+    patterns: tuple[str, ...]
+
+    def matches(self, name: str) -> bool:
+        return name in self.names or any(re.search(p, name) for p in self.patterns)
+
+
 @dataclass
 class _Shape:
     """Constraints that apply together at one location in a response."""
 
     kind: str | None = None
     required: set[str] = field(default_factory=set)
-    properties: dict[str, list[dict]] = field(default_factory=dict)
-    items: list[dict] = field(default_factory=list)
-    allowed: set[str] | None = None
+    properties: dict[str, list[Any]] = field(default_factory=dict)
+    items: list[Any] = field(default_factory=list)
+    patterns: tuple[str, ...] = ()
+    evaluates_all: bool = False
+    limits: tuple[_Keys, ...] = ()
+    accepts_empty: bool = True
+    literal: str | None = None
     sources: frozenset[int] = frozenset()
 
-    def restrict(self, names: set[str]) -> None:
-        self.allowed = names if self.allowed is None else self.allowed & names
+    def allows(self, name: str) -> bool:
+        return all(limit.matches(name) for limit in self.limits)
 
-    def combine(self, other: _Shape) -> _Shape:
+    def possible_object(self) -> bool:
+        if any(not self.allows(name) for name in self.required):
+            return False
+        # If a closure bounds the keys, check whether any nonempty object
+        # survives the intersection when oneOf has excluded the empty one.
+        if not self.accepts_empty:
+            for limit in self.limits:
+                if not limit.patterns:
+                    return any(self.allows(name) for name in limit.names)
+        return True
+
+    def combine(self, other: _Shape) -> _Shape | None:
+        kind = self.kind or other.kind
+        if self.kind and other.kind and self.kind != other.kind:
+            if {self.kind, other.kind} != {"integer", "number"}:
+                return None
+            kind = "integer"
+        if self.literal and other.literal and self.literal != other.literal:
+            return None
         properties = self.properties.copy()
         for name, schemas in other.properties.items():
             properties[name] = properties.get(name, []) + schemas
-        result = _Shape(
-            kind=self.kind or other.kind,
+        return _Shape(
+            kind=kind,
             required=self.required | other.required,
             properties=properties,
             items=self.items + other.items,
-            allowed=self.allowed,
+            patterns=self.patterns + other.patterns,
+            evaluates_all=self.evaluates_all or other.evaluates_all,
+            limits=self.limits + other.limits,
+            accepts_empty=self.accepts_empty and other.accepts_empty,
+            literal=self.literal or other.literal,
             sources=self.sources | other.sources,
         )
-        if other.allowed is not None:
-            result.restrict(other.allowed)
-        return result
 
 
 def _intersect(left: list[_Shape], right: list[_Shape]) -> list[_Shape]:
     return [
-        a.combine(b)
-        for a in left for b in right
-        if not a.kind or not b.kind or a.kind == b.kind
+        combined for a in left for b in right
+        if (combined := a.combine(b)) is not None
     ]
 
 
 def _resolve(document: dict, ref: str) -> Any:
     """Follow a local JSON pointer without loading external documents."""
+    if not ref.startswith("#"):
+        return None
+    ref = unquote(ref)
     if not ref.startswith("#/"):
         return None
     target: Any = document
@@ -221,57 +266,81 @@ def _expand(
     schema: Any, document: dict, active: frozenset[int] = frozenset(),
 ) -> list[_Shape]:
     """Distribute conjunction over alternatives, deferring child locations."""
-    if schema is False or schema == "false":
+    if schema is False:
         return []
     if not isinstance(schema, dict) or id(schema) in active:
         return [_Shape()]
     active = active | {id(schema)}
+    target = _resolve(document, schema.get("$ref", ""))
+    if "$ref" in schema and str(document.get("openapi", "")).startswith("3.0."):
+        return _expand(target, document, active)
+
     kind = schema.get("type")
     properties = schema.get("properties", {})
     items = schema.get("items")
     shape = _Shape(
         required=set(schema.get("required", [])),
         properties={name: [value] for name, value in properties.items()},
-        items=[items] if isinstance(items, dict) else [],
+        items=[items] if isinstance(items, (dict, bool)) else [],
+        patterns=tuple(schema.get("patternProperties", {})),
+        accepts_empty=not schema.get("required") and not schema.get("minProperties"),
+        evaluates_all="additionalProperties" in schema,
         sources=frozenset({id(schema)}) if schema.keys() - {"$ref"} else frozenset(),
     )
     # additionalProperties only sees declarations in this exact subschema.
-    if schema.get("additionalProperties") in (False, "false"):
-        shape.restrict(set(properties))
+    if schema.get("additionalProperties") is False:
+        shape.limits = (_Keys(frozenset(properties), shape.patterns),)
+    if schema.get("maxProperties") == 0:
+        shape.limits += (_Keys(frozenset(), ()),)
     shapes = [shape]
     if kind:
         kinds = kind if isinstance(kind, list) else [kind]
         shapes = _intersect(shapes, [_Shape(kind=k) for k in kinds])
 
-    target = _resolve(document, schema.get("$ref", ""))
-    if isinstance(target, dict):
+    for values in ([schema["const"]] if "const" in schema else None, schema.get("enum")):
+        if values is not None:
+            shapes = _intersect(shapes, [
+                _Shape(literal=json.dumps(value, sort_keys=True)) for value in values
+            ])
+    if isinstance(target, (dict, bool)):
         shapes = _intersect(shapes, _expand(target, document, active))
     for member in schema.get("allOf", []):
         shapes = _intersect(shapes, _expand(member, document, active))
     if "oneOf" in schema:
-        choices = [
-            option for member in schema["oneOf"]
-            for option in _expand(member, document, active)
-        ]
+        branches = [_expand(member, document, active) for member in schema["oneOf"]]
+        # An empty object is valid only if exactly one branch accepts it.
+        empty_matches = sum(
+            any(option.kind in (None, "object") and option.accepts_empty for option in branch)
+            for branch in branches
+        )
+        choices = []
+        for member, branch in zip(schema["oneOf"], branches):
+            if schema["oneOf"].count(member) > 1:
+                continue
+            for option in branch:
+                option.accepts_empty &= empty_matches == 1
+                choices.append(option)
         shapes = _intersect(shapes, choices)
 
     # unevaluatedProperties also sees declarations in the selected branches.
-    if schema.get("unevaluatedProperties") in (False, "false"):
+    if "unevaluatedProperties" in schema:
         for option in shapes:
-            option.restrict(set(option.properties))
+            if schema["unevaluatedProperties"] is False and not option.evaluates_all:
+                option.limits += (_Keys(frozenset(option.properties), option.patterns),)
+            option.evaluates_all = True
     return shapes
 
 
 @dataclass
 class _Schema:
-    parts: list[dict]
+    parts: list[Any]
     document: dict
 
     def alternatives(self) -> list[_Shape]:
         shapes = [_Shape()]
         for part in self.parts:
             shapes = _intersect(shapes, _expand(part, self.document))
-        return shapes
+        return [s for s in shapes if s.kind != "object" or s.possible_object()]
 
 
 def _field_path(prefix: str, name: str) -> str:
@@ -293,6 +362,28 @@ class _Difference:
 _Pair = tuple[frozenset[int], frozenset[int]]
 
 
+def _tag_variants(
+    offered: _Shape, choices: list[_Shape], document: dict,
+) -> Iterator[_Shape]:
+    """Let each possible discriminator value select its own client branch."""
+    if offered.kind == "object" and len(choices) > 1:
+        for name, parts in offered.properties.items():
+            if not offered.allows(name) or not any(name in c.properties for c in choices):
+                continue
+            options = _Schema(parts, document).alternatives()
+            values = {option.literal for option in options}
+            if None in values or len(values) < 2:
+                continue
+            for value in sorted(v for v in values if v is not None):
+                properties = offered.properties.copy()
+                properties[name] = [*parts, {"const": json.loads(value)}]
+                yield from _tag_variants(
+                    replace(offered, properties=properties), choices, document,
+                )
+            return
+    yield offered
+
+
 def _compare_schemas(
     expected: _Schema,
     actual: _Schema,
@@ -302,62 +393,75 @@ def _compare_schemas(
     """Every provider shape must satisfy at least one consumer alternative."""
     result = _Difference()
     choices = expected.alternatives()
-    expects_object = any(
-        choice.kind == "object" or (choice.kind is None and choice.required)
-        for choice in choices
-    )
-    expects_array = any(choice.kind == "array" for choice in choices)
     for offered in actual.alternatives():
-        # An untyped object must not escape its requirements through a
-        # nullable client's null branch.
-        offered_kind = offered.kind
-        if offered_kind is None:
-            if offered.items and expects_array:
-                offered_kind = "array"
-            elif expects_object:
-                offered_kind = "object"
-        failures = []
-        for wanted in choices:
-            kind = offered_kind or wanted.kind
-            if wanted.kind and wanted.kind != kind:
+        kinds = [offered.kind]
+        if offered.kind is None:
+            kinds = []
+            if any(c.kind == "object" or (not c.kind and (c.required or c.properties))
+                   for c in choices):
+                kinds.append("object")
+            if offered.items and any(c.kind == "array" or (not c.kind and c.items)
+                                     for c in choices):
+                kinds.append("array")
+        for kind in kinds or [None]:
+            if kind == "object" and not offered.possible_object():
                 continue
-            pair = (wanted.sources, offered.sources)
-            if pair in active:
-                break
-
-            diff = _Difference()
-            if kind in (None, "object"):
-                names = set(offered.properties)
-                if offered.allowed is not None:
-                    names &= offered.allowed
-                diff.missing.update(
-                    _field_path(prefix, name) for name in wanted.required - names
-                )
-                for name in sorted(names & wanted.properties.keys()):
-                    diff.include(_compare_schemas(
-                        _Schema(wanted.properties[name], expected.document),
-                        _Schema(offered.properties[name], actual.document),
-                        _field_path(prefix, name), active | {pair},
-                    ))
-            if kind in (None, "array") and wanted.items and offered.items:
-                diff.include(_compare_schemas(
-                    _Schema(wanted.items, expected.document),
-                    _Schema(offered.items, actual.document),
-                    prefix + "[]", active | {pair},
+            for variant in _tag_variants(replace(offered, kind=kind), choices, actual.document):
+                result.include(_match_shape(
+                    choices, variant, expected.document, actual.document, prefix, active,
                 ))
-            if not diff.missing and not diff.error:
-                break
-            failures.append(diff)
+    return result
+
+
+def _match_shape(
+    choices: list[_Shape], offered: _Shape, expected_doc: dict, actual_doc: dict,
+    prefix: str, active: frozenset[_Pair],
+) -> _Difference:
+    result = _Difference()
+    failures = []
+    for wanted in choices:
+        kind = offered.kind or wanted.kind
+        if wanted.kind and wanted.kind != kind and (wanted.kind, kind) != ("number", "integer"):
+            continue
+        if wanted.literal and offered.literal and wanted.literal != offered.literal:
+            continue
+        pair = (wanted.sources, offered.sources)
+        if pair in active:
+            break
+
+        diff = _Difference()
+        if kind in (None, "object"):
+            names = {name for name in offered.properties if offered.allows(name)}
+            diff.missing.update(
+                _field_path(prefix, name) for name in wanted.required - names
+            )
+            for name in sorted(names & wanted.properties.keys()):
+                if not wanted.allows(name):
+                    continue
+                diff.include(_compare_schemas(
+                    _Schema(wanted.properties[name], expected_doc),
+                    _Schema(offered.properties[name], actual_doc),
+                    _field_path(prefix, name), active | {pair},
+                ))
+        if kind in (None, "array") and wanted.items and offered.items:
+            diff.include(_compare_schemas(
+                _Schema(wanted.items, expected_doc),
+                _Schema(offered.items, actual_doc),
+                prefix + "[]", active | {pair},
+            ))
+        if not diff.missing and not diff.error:
+            break
+        failures.append(diff)
+    else:
+        if not failures:
+            kinds = " or ".join(str(choice.kind) for choice in choices)
+            result.error = f"Type mismatch: expected '{kinds}', got '{offered.kind}'"
         else:
-            if not failures:
-                kinds = " or ".join(str(choice.kind) for choice in choices)
-                result.error = f"Type mismatch: expected '{kinds}', got '{offered.kind}'"
-            else:
-                # Ignore branches ruled out by a child type mismatch if
-                # another branch matches the types but lacks fields.
-                applicable = [diff for diff in failures if not diff.error]
-                for failure in applicable or failures:
-                    result.include(failure)
+            # Ignore branches ruled out by a child type mismatch if
+            # another branch matches the types but lacks fields.
+            applicable = [diff for diff in failures if not diff.error]
+            for failure in applicable or failures:
+                result.include(failure)
     return result
 
 
