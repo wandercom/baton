@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import random
 from unittest.mock import AsyncMock, Mock
@@ -174,6 +175,48 @@ def _check_nodes(state, names):
     assert state.node_count == len(names)
     assert state.live_nodes == names
     assert state.health_summary == dict.fromkeys(names, "healthy")
+
+
+@pytest.mark.parametrize(("reply", "expected"), [
+    (ACK, "1"),
+    (
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        b"Content-Encoding: gzip\r\nContent-Length: 32\r\n\r\n"
+        + gzip.compress(b'{"ok": true}', mtime=0),
+        "1",
+    ),
+    (ACK.replace(b"200 OK", b"200 O\x00K"), "0"),
+])
+def test_relay_heartbeat(monkeypatch, reply, expected):
+    async def check():
+        rounds = _Rounds(monkeypatch, scheme="http://")
+        await rounds.outage()
+        state = await rounds.step([(reply,)], expected, await _nodes(["fern"]))
+        if expected == "1":
+            _check_nodes(state, ["fern"])
+        else:
+            assert not rounds.pulls
+
+    asyncio.run(check())
+
+
+def test_gzip_state_limit(monkeypatch):
+    async def check():
+        rounds = _Rounds(monkeypatch, scheme="http://")
+        _, body = await _nodes(["fern"])
+        compressed = gzip.compress(body + b" " * 256, mtime=0)
+        header = CHUNK_HEADER.replace(
+            b"Transfer-Encoding:", b"Content-Encoding: gzip\r\nTransfer-Encoding:"
+        )
+        reply = (header, f"{len(compressed):x}\r\n".encode(), compressed, b"\r\n0\r\n\r\n")
+        monkeypatch.setattr("baton.federation._MAX_BODY_BYTES", len(body) + 256)
+        state = await rounds.step([OK], "1", reply)
+        _check_nodes(state, ["fern"])
+        monkeypatch.setattr("baton.federation._MAX_BODY_BYTES", len(body) + 255)
+        await rounds.step([OK], "1", reply)
+        assert rounds.pulls[-1] is None
+
+    asyncio.run(check())
 
 
 def test_split_heartbeat_and_nodes(monkeypatch):

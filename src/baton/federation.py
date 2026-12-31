@@ -11,6 +11,8 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
+import gzip
+import io
 import json
 import logging
 import re
@@ -107,8 +109,10 @@ async def _read_headers(reader: _ResponseReader) -> dict[bytes, bytes]:
         if re.search(rb"[\x00-\x08\x0a-\x1f\x7f]", value):
             raise ValueError("Invalid HTTP header value")
         name = name.lower()
-        if name in (b"content-length", b"transfer-encoding") and name in headers:
-            raise ValueError("Duplicate HTTP framing header")
+        if name in headers and name in (
+            b"content-length", b"transfer-encoding", b"content-encoding",
+        ):
+            raise ValueError("Duplicate HTTP response header")
         headers[name] = value.strip(b" \t")
     return headers
 
@@ -145,7 +149,7 @@ async def _read_response(stream: asyncio.StreamReader) -> dict:
     """Read one successful JSON reply without waiting past its body."""
     reader = _ResponseReader(stream)
     status = await reader.line()
-    if not re.fullmatch(rb"HTTP/1\.[01] 200 [^\r\n]*\r\n", status):
+    if not re.fullmatch(rb"HTTP/1\.[01] 200 [\t -~\x80-\xff]*\r\n", status):
         raise ValueError("Expected HTTP 200")
     headers = await _read_headers(reader)
     encoding = headers.get(b"transfer-encoding")
@@ -160,6 +164,15 @@ async def _read_response(stream: asyncio.StreamReader) -> dict:
         body = await reader.readexactly(int(length))
     else:
         body = await reader.read_to_close()
+
+    content_encoding = headers.get(b"content-encoding", b"identity").lower()
+    if content_encoding == b"gzip":
+        with gzip.GzipFile(fileobj=io.BytesIO(body), mode="rb") as compressed:
+            body = compressed.read(_MAX_BODY_BYTES + 1)
+        if len(body) > _MAX_BODY_BYTES:
+            raise ValueError("Decoded HTTP body too large")
+    elif content_encoding != b"identity":
+        raise ValueError("Unsupported HTTP content encoding")
 
     data = json.loads(body, parse_constant=_reject_json_constant)
     if not isinstance(data, dict):
