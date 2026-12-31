@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterator
@@ -92,12 +93,21 @@ def check_compatibility(
 class _ContractLoader(yaml.SafeLoader):
     """Preserve field spelling while constructing typed schema values."""
 
+    # JSON has no timestamp type. Keep date-like YAML scalars as strings.
+    yaml_implicit_resolvers = {
+        key: [rule for rule in rules if rule[0] != "tag:yaml.org,2002:timestamp"]
+        for key, rules in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
         self.flatten_mapping(node)
         result = {}
         for key, value in node.value:
             name = self.construct_scalar(key)
-            if name == "required" and isinstance(value, yaml.SequenceNode):
+            if (
+                name == "required" and isinstance(value, yaml.SequenceNode)
+                and all(isinstance(item, yaml.ScalarNode) for item in value.value)
+            ):
                 result[name] = [self.construct_scalar(item) for item in value.value]
             else:
                 result[name] = self.construct_object(value, deep=deep)
@@ -262,10 +272,32 @@ def _resolve(document: dict, ref: str) -> Any:
     return target
 
 
+def _normalize_json(value: Any) -> Any:
+    """JSON numbers compare by value, while booleans are distinct from numbers."""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, list):
+        return [_normalize_json(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _normalize_json(item) for key, item in value.items()}
+    return value
+
+
+def _literal_shape(value: Any) -> _Shape:
+    value = _normalize_json(value)
+    kind = {
+        type(None): "null", bool: "boolean", int: "integer", float: "number",
+        str: "string", list: "array", dict: "object",
+    }[type(value)]
+    return _Shape(kind=kind, literal=json.dumps(value, sort_keys=True))
+
+
 def _expand(
     schema: Any, document: dict, active: frozenset[int] = frozenset(),
 ) -> list[_Shape]:
     """Distribute conjunction over alternatives, deferring child locations."""
+    if isinstance(schema, _Shape):
+        return [schema]
     if schema is False:
         return []
     if not isinstance(schema, dict) or id(schema) in active:
@@ -299,9 +331,7 @@ def _expand(
 
     for values in ([schema["const"]] if "const" in schema else None, schema.get("enum")):
         if values is not None:
-            shapes = _intersect(shapes, [
-                _Shape(literal=json.dumps(value, sort_keys=True)) for value in values
-            ])
+            shapes = _intersect(shapes, [_literal_shape(value) for value in values])
     if isinstance(target, (dict, bool)):
         shapes = _intersect(shapes, _expand(target, document, active))
     for member in schema.get("allOf", []):
@@ -314,8 +344,10 @@ def _expand(
             for branch in branches
         )
         choices = []
-        for member, branch in zip(schema["oneOf"], branches):
-            if schema["oneOf"].count(member) > 1:
+        keys = [json.dumps(_normalize_json(m), sort_keys=True) for m in schema["oneOf"]]
+        counts = Counter(keys)
+        for key, branch in zip(keys, branches):
+            if counts[key] > 1:
                 continue
             for option in branch:
                 option.accepts_empty &= empty_matches == 1
@@ -362,22 +394,21 @@ class _Difference:
 _Pair = tuple[frozenset[int], frozenset[int]]
 
 
-def _tag_variants(
+def _property_variants(
     offered: _Shape, choices: list[_Shape], document: dict,
 ) -> Iterator[_Shape]:
-    """Let each possible discriminator value select its own client branch."""
+    """Let each provider property alternative select its own client branch."""
     if offered.kind == "object" and len(choices) > 1:
         for name, parts in offered.properties.items():
             if not offered.allows(name) or not any(name in c.properties for c in choices):
                 continue
             options = _Schema(parts, document).alternatives()
-            values = {option.literal for option in options}
-            if None in values or len(values) < 2:
+            if len(options) < 2:
                 continue
-            for value in sorted(v for v in values if v is not None):
+            for option in options:
                 properties = offered.properties.copy()
-                properties[name] = [*parts, {"const": json.loads(value)}]
-                yield from _tag_variants(
+                properties[name] = [option]
+                yield from _property_variants(
                     replace(offered, properties=properties), choices, document,
                 )
             return
@@ -406,7 +437,8 @@ def _compare_schemas(
         for kind in kinds or [None]:
             if kind == "object" and not offered.possible_object():
                 continue
-            for variant in _tag_variants(replace(offered, kind=kind), choices, actual.document):
+            variants = _property_variants(replace(offered, kind=kind), choices, actual.document)
+            for variant in variants:
                 result.include(_match_shape(
                     choices, variant, expected.document, actual.document, prefix, active,
                 ))

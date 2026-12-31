@@ -1,16 +1,18 @@
 """Response field removal through the public compatibility checker."""
 
 import ast
+import asyncio
 import json
 import random
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from threading import Barrier
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from baton.compat import CompatReport, check_compatibility
+from baton.compat import CompatReport, check_compatibility, validate_service_runtime
 from baton.schemas import DependencySpec, ServiceManifest
 from tests.test_compat_contract_edges import _operation
 
@@ -539,3 +541,77 @@ def test_each_provider_tag_can_match_a_different_branch(tmp_path: Path):
         provider["properties"]["kind"] = {"enum": ["retail", "wholesale"]}
         _write(tmp_path, "p", {"/x": provider})
         _assert_report(_check(tmp_path, "c"), expected)
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_boolean_and_integer_tags_are_distinct(tmp_path: Path, present: bool):
+    client = {"type": "object", "required": ["id"]}
+    provider = {
+        "type": "object",
+        "required": ["tag"],
+        "oneOf": [{"properties": {"tag": {"const": tag}}} for tag in (True, 1)],
+    }
+    if present:
+        provider["properties"] = {"id": _STRING}
+    _write(tmp_path, "c", {"/x": client})
+    _write(tmp_path, "p", {"/x": provider})
+    _assert_report(_check(tmp_path, "c"), {} if present else {("c", "GET", "/x"): ["id"]})
+
+
+@pytest.mark.parametrize("second", ["integer", "boolean"])
+def test_property_alternatives_match_object_branches(tmp_path: Path, second: str):
+    client = {"oneOf": [_closed("id", kind) for kind in ("string", "integer")]}
+    provider = _requires("id")
+    provider["properties"]["id"] = {"oneOf": [_STRING, {"type": second}]}
+    _write(tmp_path, "c", {"/x": client})
+    _write(tmp_path, "p", {"/x": provider})
+    report = _check(tmp_path, "c")
+    if second == "integer":
+        _assert_report(report, {})
+    else:
+        issue, = report.issues
+        assert "Type mismatch" in issue.detail and "boolean" in issue.detail
+
+
+def test_nullable_items_constrained_by_const(tmp_path: Path):
+    item = {"type": ["object", "null"]}
+    _write(tmp_path, "c", {"/x": _array({**item, "required": ["id"]})})
+    _write(tmp_path, "p", {"/x": _array(item)})
+    _assert_report(_check(tmp_path, "c"), {("c", "GET", "/x"): ["[].id"]})
+    _write(tmp_path, "p", {"/x": _array({**item, "const": None})})
+    _assert_report(_check(tmp_path, "c"), {})
+
+
+def test_equivalent_integer_constants(tmp_path: Path):
+    _write(tmp_path, "c", {"/x": {"type": "integer", "const": 0}})
+    _write(tmp_path, "p", {"/x": {"type": "integer", "const": 0.0}})
+    _assert_report(_check(tmp_path, "c"), {})
+
+
+def test_yaml_string_enum_date(tmp_path: Path):
+    schema = {"type": "string", "enum": ["2026-04-05"]}
+    _write(tmp_path, "c", {"/x": schema})
+    _write(tmp_path, "p", {"/x": schema})
+    raw = (tmp_path / "p.json").read_text()
+    (tmp_path / "p.yaml").write_text(raw.replace('"2026-04-05"', "2026-04-05"))
+    provider = ServiceManifest(name="p", api_spec="p.yaml")
+    _assert_report(check_compatibility(provider, [_client("c")], tmp_path), {})
+
+
+def test_yaml_example_required_list(tmp_path: Path, monkeypatch):
+    operation = _operation("200", _object("id"))
+    media = operation["responses"]["200"]["content"]["application/json"]
+    media["example"] = {"required": [{}]}
+    spec = {"openapi": "3.1.0", "paths": {"/x": {"get": operation}}}
+    (tmp_path / "p.yaml").write_text(json.dumps(spec))
+    _write(tmp_path, "c", {"/x": _requires("id")})
+    provider = ServiceManifest(name="p", api_spec="p.yaml")
+    _assert_report(check_compatibility(provider, [_client("c")], tmp_path), {})
+
+    writer = Mock(wait_closed=AsyncMock())
+    monkeypatch.setattr(asyncio, "open_connection", AsyncMock(return_value=(None, writer)))
+    probe = AsyncMock(return_value=Mock(reachable=True, status_code=200))
+    monkeypatch.setattr("baton.compat._probe_endpoint", probe)
+    result = asyncio.run(validate_service_runtime("local", 1234, "p.yaml", tmp_path))
+    assert result.compatible and result.probed_endpoints == 1
+    probe.assert_awaited_once_with("local", 1234, "/x", "GET", 5.0)
