@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from datetime import datetime, timezone
 
@@ -28,6 +29,63 @@ logger = logging.getLogger(__name__)
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+async def _read_headers(reader: asyncio.StreamReader) -> dict[bytes, bytes]:
+    """Read through the blank line ending the headers or chunk trailers."""
+    headers = {}
+    while (line := await reader.readuntil(b"\r\n")) != b"\r\n":
+        name, value = line[:-2].split(b":", 1)
+        if not re.fullmatch(rb"[!#$%&'*+.^_\x60|~0-9A-Za-z-]+", name):
+            raise ValueError("Invalid HTTP header name")
+        if re.search(rb"[\x00-\x08\x0a-\x1f\x7f]", value):
+            raise ValueError("Invalid HTTP header value")
+        name = name.lower()
+        if name in (b"content-length", b"transfer-encoding") and name in headers:
+            raise ValueError("Duplicate HTTP framing header")
+        headers[name] = value.strip(b" \t")
+    return headers
+
+
+async def _read_chunked_body(reader: asyncio.StreamReader) -> bytes:
+    body = bytearray()
+    while True:
+        line = await reader.readuntil(b"\r\n")
+        size = line[:-2].split(b";", 1)[0].rstrip(b" \t")
+        if not re.fullmatch(rb"[0-9a-fA-F]+", size):
+            raise ValueError("Invalid HTTP chunk size")
+        length = int(size, 16)
+        if length == 0:
+            await _read_headers(reader)
+            return bytes(body)
+        body.extend(await reader.readexactly(length))
+        if await reader.readexactly(2) != b"\r\n":
+            raise ValueError("Missing HTTP chunk terminator")
+
+
+async def _read_response(reader: asyncio.StreamReader) -> dict:
+    """Read one successful JSON reply without waiting past its body."""
+    status = await reader.readuntil(b"\r\n")
+    if not re.fullmatch(rb"HTTP/1\.[01] 200 [^\r\n]*\r\n", status):
+        raise ValueError("Expected HTTP 200")
+    headers = await _read_headers(reader)
+    encoding = headers.get(b"transfer-encoding")
+    length = headers.get(b"content-length")
+    if encoding is not None:
+        if encoding.lower() != b"chunked" or length is not None:
+            raise ValueError("Invalid or unsupported HTTP transfer encoding")
+        body = await _read_chunked_body(reader)
+    elif length is not None:
+        if not length.isdigit():
+            raise ValueError("Invalid HTTP content length")
+        body = await reader.readexactly(int(length))
+    else:
+        body = await reader.read()
+
+    data = json.loads(body)
+    if not isinstance(data, dict):
+        raise ValueError("Expected a JSON object")
+    return data
 
 
 class FederationServer:
@@ -183,7 +241,7 @@ class FederationServer:
         encoded = body.encode()
         writer.write(
             f"HTTP/1.1 {status} {reason}\r\n"
-            f"Content-Type: application/json\r\n"
+            "Content-Type: application/json\r\n"
             f"Content-Length: {len(encoded)}\r\n"
             f"Connection: close\r\n\r\n".encode()
             + encoded
@@ -249,10 +307,12 @@ class FederationManager:
 
             if reachable:
                 self._consecutive_failures[peer.name] = 0
-                # Pull peer state
-                peer_state = await self._pull_peer_state(peer)
-                if peer_state:
-                    self._server.update_peer(peer_state)
+                heartbeat = _now_iso()
+                self._server.update_peer(PeerState(
+                    cluster_name=peer.name,
+                    reachable=True,
+                    last_heartbeat=heartbeat,
+                ))
 
                 # Check for restore
                 if peer.name in self._failed_over:
@@ -263,6 +323,13 @@ class FederationManager:
                         "timestamp": _now_iso(),
                     })
                     logger.info(f"Federation: peer '{peer.name}' restored")
+
+                # Node details are optional and cannot change the heartbeat result.
+                details = await self._pull_peer_state(peer)
+                if details is not None:
+                    details.reachable = True
+                    details.last_heartbeat = heartbeat
+                    self._server.update_peer(details)
             else:
                 failures = self._consecutive_failures.get(peer.name, 0) + 1
                 self._consecutive_failures[peer.name] = failures
@@ -305,29 +372,34 @@ class FederationManager:
             data["health_summary"] = health
         return data
 
+    async def _request(
+        self, peer: ClusterIdentity, request_line: str, body: bytes = b""
+    ) -> dict:
+        host, port = self._parse_endpoint(peer.api_endpoint)
+        headers = f"{request_line} HTTP/1.1\r\nHost: {host}:{port}\r\n"
+        if body:
+            headers += (
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+            )
+        headers += "Connection: close\r\n\r\n"
+
+        async with asyncio.timeout(self._config.heartbeat_timeout_s):
+            reader, writer = await asyncio.open_connection(host, port)
+            try:
+                writer.write(headers.encode() + body)
+                await writer.drain()
+                return await _read_response(reader)
+            finally:
+                writer.close()
+
     async def _send_heartbeat(self, peer: ClusterIdentity, data: dict) -> bool:
         """Send heartbeat to a peer. Returns True if successful."""
         try:
-            host, port = self._parse_endpoint(peer.api_endpoint)
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port),
-                timeout=self._config.heartbeat_timeout_s,
+            response = await self._request(
+                peer, "POST /federation/heartbeat", json.dumps(data).encode()
             )
-            body = json.dumps(data).encode()
-            request = (
-                f"POST /federation/heartbeat HTTP/1.1\r\n"
-                f"Host: {host}:{port}\r\n"
-                f"Content-Type: application/json\r\n"
-                f"Content-Length: {len(body)}\r\n"
-                f"Connection: close\r\n\r\n"
-            ).encode() + body
-            writer.write(request)
-            await writer.drain()
-
-            response = await asyncio.wait_for(reader.read(4096), timeout=self._config.heartbeat_timeout_s)
-            writer.close()
-
-            return b"200" in response.split(b"\r\n", 1)[0]
+            return response.get("ok") is True
         except Exception as e:
             logger.debug(f"Heartbeat to {peer.name} failed: {e}")
             return False
@@ -335,40 +407,22 @@ class FederationManager:
     async def _pull_peer_state(self, peer: ClusterIdentity) -> PeerState | None:
         """Pull node state from a peer via GET /federation/nodes."""
         try:
-            host, port = self._parse_endpoint(peer.api_endpoint)
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port),
-                timeout=self._config.heartbeat_timeout_s,
+            data = await self._request(peer, "GET /federation/nodes")
+            nodes = data["nodes"]
+            if nodes == []:
+                # The server returns an empty list before local state is available.
+                nodes = {}
+            return PeerState(
+                cluster_name=peer.name,
+                node_count=len(nodes),
+                live_nodes=data["live_nodes"],
+                health_summary={
+                    name: info.get("health", "unknown") for name, info in nodes.items()
+                },
             )
-            request = (
-                f"GET /federation/nodes HTTP/1.1\r\n"
-                f"Host: {host}:{port}\r\n"
-                f"Connection: close\r\n\r\n"
-            ).encode()
-            writer.write(request)
-            await writer.drain()
-
-            response = await asyncio.wait_for(reader.read(65536), timeout=self._config.heartbeat_timeout_s)
-            writer.close()
-
-            # Parse response body
-            parts = response.split(b"\r\n\r\n", 1)
-            if len(parts) == 2:
-                data = json.loads(parts[1])
-                health_summary = {}
-                for name, info in data.get("nodes", {}).items():
-                    health_summary[name] = info.get("health", "unknown")
-                return PeerState(
-                    cluster_name=peer.name,
-                    reachable=True,
-                    last_heartbeat=_now_iso(),
-                    node_count=len(data.get("nodes", {})),
-                    live_nodes=data.get("live_nodes", []),
-                    health_summary=health_summary,
-                )
         except Exception as e:
             logger.debug(f"Pull state from {peer.name} failed: {e}")
-        return None
+            return None
 
     @staticmethod
     def _parse_endpoint(endpoint: str) -> tuple[str, int]:
