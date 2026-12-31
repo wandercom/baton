@@ -7,6 +7,7 @@ fingerprints in log output.
 
 from __future__ import annotations
 
+import codecs
 import json
 import re
 import time
@@ -145,39 +146,56 @@ class ServiceLogCollector:
     ) -> Iterator[dict]:
         """Yield recent records, then wait for and yield newly appended records."""
         path = Path(project_dir) / BATON_DIR / LOGS_FILE
-        while not path.exists():
-            time.sleep(poll_interval)
+        # Take the snapshot before the iterator can wait or read ahead.
+        try:
+            history_size = path.stat().st_size
+        except FileNotFoundError:
+            history_size = 0
+        return _follow_records(path, history_size, last_n, poll_interval, node, severity)
 
-        with open(path) as log_file:
-            history: list[str] = []
-            while True:
-                offset = log_file.tell()
-                line = log_file.readline()
+
+def _follow_records(
+    path: Path,
+    history_size: int,
+    last_n: int | None,
+    poll_interval: float,
+    node: str | None,
+    severity: str | None,
+) -> Iterator[dict]:
+    while not path.exists():
+        time.sleep(poll_interval)
+
+    with open(path) as log_file:
+        # Bound the first read in bytes, but use the same encoding as read_jsonl.
+        # The decoder retains any unfinished character across reads.
+        decoder = codecs.getincrementaldecoder(log_file.encoding)()
+        pending = ""
+        after_cr = False
+        history = True
+        while True:
+            data = log_file.buffer.read(history_size if history else 65536)
+            if not data and not history:
+                time.sleep(poll_interval)
+                continue
+
+            text = decoder.decode(data)
+            # A trailing CR completes a line immediately, even if its LF arrives later.
+            if after_cr and text.startswith("\n"):
+                text = text[1:]
+            after_cr = text.endswith("\r")
+            lines = re.split(r"\r\n?|\n", pending + text)
+            pending = lines.pop()
+
+            if history:
+                history = False
+                if last_n == 0:
+                    continue
+                if last_n is not None:
+                    lines = lines[-last_n:]
+
+            for line in lines:
+                line = line.strip()
                 if not line:
-                    break
-                if not line.endswith("\n"):
-                    log_file.seek(offset)
-                    break
-                history.append(line)
-
-            if last_n is not None:
-                history = history[-last_n:]
-            for line in history:
-                if not line.strip():
-                    continue
-                record = json.loads(line)
-                if _matches_filters(record, node=node, severity=severity):
-                    yield record
-
-            while True:
-                offset = log_file.tell()
-                line = log_file.readline()
-                if not line or not line.endswith("\n"):
-                    log_file.seek(offset)
-                    time.sleep(poll_interval)
-                    continue
-
-                if not line.strip():
                     continue
                 record = json.loads(line)
                 if _matches_filters(record, node=node, severity=severity):
