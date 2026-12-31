@@ -11,12 +11,82 @@ import hmac
 import json
 import logging
 import os
-from typing import Protocol
+from pathlib import Path
+from threading import RLock
+from typing import Callable, Protocol
 
 from baton.adapter import Adapter
-from baton.schemas import SecurityConfig
+from baton.schemas import ControlEndpoint, SecurityConfig
 
 logger = logging.getLogger(__name__)
+
+
+def control_headers(endpoint: ControlEndpoint) -> dict[str, str]:
+    if not endpoint.auth:
+        return {}
+    token = os.environ.get(endpoint.token_env) if endpoint.token_env else None
+    if not token or not token.isascii() or not token.isprintable():
+        raise ValueError("Missing or invalid control token")
+    return {"authorization": f"Bearer {token}"}
+
+
+async def control_post(
+    host: str, port: int, path: str, payload: dict, *, endpoint: ControlEndpoint | None = None,
+) -> tuple[int, str]:
+    """Minimal HTTP/1.1 POST to an adapter control server. Returns (status, body)."""
+    authorization = ""
+    options = {}
+    if endpoint:
+        headers = control_headers(endpoint)
+        if headers:
+            authorization = f"Authorization: {headers['authorization']}\r\n"
+        if endpoint.tls_cert:
+            import ssl
+            options["ssl"] = ssl.create_default_context(cafile=endpoint.tls_cert)
+    body = json.dumps(payload).encode("utf-8")
+    req = (
+        f"POST {path} HTTP/1.1\r\n"
+        f"Host: {host}:{port}\r\n"
+        f"{authorization}"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        f"Connection: close\r\n"
+        f"\r\n"
+    ).encode("ascii") + body
+
+    reader, writer = await asyncio.open_connection(host, port, **options)
+    try:
+        writer.write(req)
+        await writer.drain()
+        status_line = await reader.readline()
+        parts = status_line.decode("ascii", errors="replace").split(" ", 2)
+        status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        # Drain headers
+        content_length = 0
+        while True:
+            line = await reader.readline()
+            if line in (b"\r\n", b"\n", b""):
+                break
+            decoded = line.decode("ascii", errors="replace").strip()
+            if ":" in decoded:
+                k, v = decoded.split(":", 1)
+                if k.strip().lower() == "content-length":
+                    try:
+                        content_length = int(v.strip())
+                    except ValueError:
+                        content_length = 0
+        body_bytes = b""
+        if content_length > 0:
+            body_bytes = await reader.readexactly(content_length)
+        else:
+            body_bytes = await reader.read()
+        return status, body_bytes.decode("utf-8", errors="replace")
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
 
 
 class ControlAuthorizer(Protocol):
@@ -55,6 +125,9 @@ class AdapterControlServer:
         self._auth_required = False
         self._authorizer = authorizer
         self._service_events: list[dict] = []
+        self.commit_routing: Callable[[str, dict], None] | None = None
+        self.routing_lock = RLock()
+        self._tls_cert = ""
         if security and security.control.auth:
             self._auth_required = True
             if self._authorizer is None and security.control.token_env:
@@ -71,18 +144,34 @@ class AdapterControlServer:
     def is_running(self) -> bool:
         return self._server is not None and self._server.is_serving()
 
+    @property
+    def endpoint(self) -> ControlEndpoint:
+        node = self._adapter.node
+        host, port = node.host, node.management_port
+        sockets = getattr(self._server, "sockets", None)
+        if sockets:
+            address = sockets[0].getsockname()
+            if isinstance(address, tuple):
+                host, port = address[:2]
+        auth = self._security.control if self._security else None
+        return ControlEndpoint(
+            host=host, port=port, auth=self._auth_required,
+            token_env=auth.token_env if auth and auth.auth else "",
+            tls_cert=self._tls_cert,
+        )
+
     async def start(self) -> None:
         """Start the control server on the adapter's management port."""
         node = self._adapter.node
         ssl_ctx = None
         if self._security and self._security.tls.mode in ("circuit", "full"):
-            from pathlib import Path as _Path
-            cert = _Path(self._security.tls.cert) if self._security.tls.cert else None
-            key = _Path(self._security.tls.key) if self._security.tls.key else None
+            cert = Path(self._security.tls.cert) if self._security.tls.cert else None
+            key = Path(self._security.tls.key) if self._security.tls.key else None
             if cert and key and cert.exists() and key.exists():
                 import ssl
                 ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                 ssl_ctx.load_cert_chain(str(cert), str(key))
+                self._tls_cert = str(cert.absolute())
         self._server = await asyncio.start_server(
             self._handle, node.host, node.management_port,
             ssl=ssl_ctx,
@@ -93,6 +182,7 @@ class AdapterControlServer:
         )
 
     async def stop(self) -> None:
+        self.commit_routing = None
         if self._server:
             self._server.close()
             await self._server.wait_closed()
@@ -134,18 +224,11 @@ class AdapterControlServer:
             method = parts[0] if parts else ""
             path = parts[1] if len(parts) > 1 else ""
 
-            # Auth check (fail-closed: if auth required but no authorizer exists, reject all)
-            if self._auth_required:
-                if self._authorizer is None:
-                    self._write_response(writer, 503, json.dumps({"error": "auth misconfigured"}))
-                    await writer.drain()
-                    writer.close()
-                    return
-                if not self._authorizer.authorize(headers):
-                    self._write_response(writer, 401, json.dumps({"error": "unauthorized"}))
-                    await writer.drain()
-                    writer.close()
-                    return
+            rejection = self._check_auth(headers)
+            if rejection:
+                self._write_response(writer, *rejection)
+                await writer.drain()
+                return
 
             if method == "GET" and path == "/health":
                 body = await self._handle_health()
@@ -168,6 +251,10 @@ class AdapterControlServer:
                 self._write_response(writer, status, body)
                 await writer.drain()
                 writer.close()
+                return
+            elif method == "POST" and path == "/routing/commit":
+                self._write_response(writer, *self._handle_commit(request_body))
+                await writer.drain()
                 return
             elif method == "POST" and path == "/routing":
                 status, body = self._handle_set_routing(request_body)
@@ -278,6 +365,37 @@ class AdapterControlServer:
             "backend": {"host": backend.host, "port": backend.port},
         })
 
+    def _check_auth(self, headers: dict[str, str]) -> tuple[int, str] | None:
+        if self._auth_required:
+            if self._authorizer is None:
+                return 503, json.dumps({"error": "auth misconfigured"})
+            if not self._authorizer.authorize(headers):
+                return 401, json.dumps({"error": "unauthorized"})
+        return None
+
+    def local_commit(self, payload: dict) -> tuple[int, str]:
+        """Apply the same authorization and validation in the owner's process."""
+        return self._check_auth(control_headers(self.endpoint)) or self._handle_commit(
+            json.dumps(payload).encode("utf-8")
+        )
+
+    def _handle_commit(self, request_body: bytes) -> tuple[int, str]:
+        if self.commit_routing is None:
+            return 503, json.dumps({"error": "no running owner"})
+        node = self._adapter.node.name
+        try:
+            data = json.loads(request_body)
+            if not isinstance(data, dict) or data.get("node") != node:
+                raise ValueError("Wrong control node")
+            self.commit_routing(node, data)
+        except ValueError as exc:
+            return 400, json.dumps({"error": str(exc)})
+        except RuntimeError as exc:
+            return 423, json.dumps({"error": str(exc)})
+        except OSError:
+            return 500, json.dumps({"error": "Could not save routing state"})
+        return 200, json.dumps({"ok": True, "node": node, "owner_id": data["owner_id"]})
+
     def _handle_set_routing(self, request_body: bytes) -> tuple[int, str]:
         """Handle POST /routing: set routing config for this adapter.
 
@@ -296,7 +414,8 @@ class AdapterControlServer:
             return 400, json.dumps({"error": str(e)})
 
         try:
-            self._adapter.set_routing(config)
+            with self.routing_lock:
+                self._adapter.set_routing(config)
         except RuntimeError as e:
             return 423, json.dumps({"error": str(e)})
 
