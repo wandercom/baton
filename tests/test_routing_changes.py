@@ -6,13 +6,15 @@ import argparse
 import asyncio
 import json
 import random
+import socket
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 from threading import Barrier
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from pydantic import ValidationError
@@ -194,7 +196,7 @@ class _Trial:
                 assert result != 0
             else:
                 assert result == 0
-                self.live = _split(pct)
+                self.live = self.saved = _split(pct)
         else:
             assert action == "show"
         self.verify()
@@ -264,3 +266,154 @@ def test_routing_sequences(project_dir: Path):
                 exc.add_note(f"seed={seed} step={step + 1} action={action} pct={pct}")
                 raise
     assert time.monotonic() - start < 30
+
+
+def test_apply_preflights_drifted_lock(project_dir):
+    mgr = LifecycleManager(project_dir)
+    other = NodeSpec(name="other", port=17002)
+    initial = ab_split(HOST, 8001, 8002)
+    config = CircuitConfig(nodes=[NODE, other], routing={"n": initial, "other": initial})
+    save_circuit_config(config, project_dir)
+    with patch.object(Adapter, "start", _no_listen), patch.object(
+        AdapterControlServer, "start", _no_listen
+    ):
+        asyncio.run(mgr.up())
+    for name in config.routing:
+        mgr.set_routing(name, initial)
+        raw = json.dumps(_split(6, locked=name == "other")).encode()
+        assert mgr._controls[name]._handle_set_routing(raw)[0] == 200
+    before = load_state(project_dir)
+    with pytest.raises(RuntimeError, match="locked"):
+        asyncio.run(mgr.apply(config))
+    assert load_state(project_dir) == mgr.state == before
+    assert mgr.adapters["n"].routing.model_dump() == _split(6)
+    assert mgr.adapters["other"].routing.model_dump() == _split(6, locked=True)
+    mgr.unlock_routing("other")
+    asyncio.run(mgr.apply(config))
+    assert all(adapter.routing == initial for adapter in mgr.adapters.values())
+
+
+def test_preview_live_drift(trial, capsys):
+    trial.step("apply")
+    trial.step("post", 6)
+    assert cli.main(["apply", "--dry-run", "--dir", str(trial.directory)]) == 0
+    assert "UPDATE ROUTING: n" in capsys.readouterr().out
+    trial.verify()
+    with patch("baton.lifecycle.running_manager", return_value=None), patch.object(
+        cli, "_owner_alive", return_value=True
+    ):
+        assert cli.main(["apply", "--dry-run", "--dir", str(trial.directory)]) == 0
+    assert "saved state only" in capsys.readouterr().out
+    trial.verify()
+
+
+@pytest.mark.parametrize("operation", ["set", "auth", "edited", "apply", "clear"])
+def test_separate_owner(project_dir, monkeypatch, operation):
+    with socket.socket() as sock:
+        sock.bind((HOST, 0))
+        port = sock.getsockname()[1]
+    node = NodeSpec(name="n", port=port - 10000, role="ingress")
+    security = {}
+    if operation == "auth":
+        monkeypatch.setenv("TEST_ROUTE_TOKEN", "test-only")
+        security = {"control": {"auth": True, "token_env": "TEST_ROUTE_TOKEN"}}
+    initial = ab_split(HOST, 8001, 8002)
+    config = CircuitConfig(nodes=[node], routing={"n": initial}, security=security)
+    save_circuit_config(config, project_dir)
+
+    async def run():
+        mgr = LifecycleManager(project_dir)
+        with patch.object(Adapter, "start", _no_listen):
+            await mgr.up(adapter_host="localhost" if operation == "edited" else HOST)
+        try:
+            adapter = mgr.adapters["n"]
+            adapter.set_backend(BackendTarget(port=8001))
+            mgr.set_routing("n", initial)
+            assert mgr._controls["n"]._handle_set_routing(json.dumps(_split(6)).encode())[0] == 200
+            if operation == "edited":
+                save_circuit_config(CircuitConfig(nodes=[NODE]), project_dir)
+            args = ["route", "set", "n", "--strategy", "weighted",
+                    "--targets", f"a:{HOST}:8001:12,b:{HOST}:8002:88"]
+            expected = _split(12)
+            if operation == "apply":
+                args = ["apply"]
+                expected = _split(80)
+            elif operation == "clear":
+                args = ["route", "clear", "n"]
+                expected = None
+            child = await asyncio.create_subprocess_exec(
+                sys.executable, "-B", "-c", "from baton.cli import main; raise SystemExit(main())",
+                *args, "--dir", str(project_dir),
+            )
+            try:
+                assert await asyncio.wait_for(child.wait(), 10) == 0
+            finally:
+                if child.returncode is None:
+                    child.kill()
+                    await child.wait()
+            assert (adapter.routing.model_dump() if adapter.routing else None) == expected
+            assert mgr.state.adapters["n"].routing_config == expected
+            assert load_state(project_dir).adapters["n"].routing_config == expected
+            if expected is None:
+                assert adapter._select_backend_named()[0].port == 8001
+        finally:
+            await mgr.down()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("command", ["set", "apply", "clear"])
+def test_owner_control_request(project_dir, monkeypatch, command):
+    monkeypatch.setenv("TEST_ROUTE_TOKEN", "test-only")
+    mgr = LifecycleManager(project_dir)
+    initial = ab_split(HOST, 8001, 8002)
+    config = CircuitConfig(
+        nodes=[NODE], routing={"n": initial},
+        security={"control": {"auth": True, "token_env": "TEST_ROUTE_TOKEN"}},
+    )
+    save_circuit_config(config, project_dir)
+    with patch.object(Adapter, "start", _no_listen), patch.object(
+        AdapterControlServer, "start", _no_listen
+    ):
+        asyncio.run(mgr.up(adapter_host="localhost"))
+    mgr.set_routing("n", initial)
+    mgr.adapters["n"].set_routing(ab_split(HOST, 8001, 8002, 6))
+
+    async def connect(host, port, **kwargs):
+        assert (host, port) == ("localhost", NODE.management_port)
+        request = asyncio.StreamReader()
+        response = asyncio.StreamReader()
+        server = Mock(write=response.feed_data, drain=AsyncMock(), close=response.feed_eof)
+
+        async def send():
+            await mgr._controls["n"]._handle(request, server)
+
+        client = Mock(write=request.feed_data, drain=send, wait_closed=AsyncMock())
+        return response, client
+
+    if command == "set":
+        save_circuit_config(CircuitConfig(nodes=[NodeSpec(name="n", port=17003)]), project_dir)
+        args = ["route", "set", "n", "--strategy", "weighted",
+                "--targets", f"a:{HOST}:8001:12,b:{HOST}:8002:88"]
+        expected = _split(12)
+    elif command == "apply":
+        args = ["apply"]
+        expected = _split(80)
+    else:
+        args = ["route", "clear", "n"]
+        expected = None
+    with patch("baton.lifecycle.running_manager", return_value=None), patch.object(
+        cli, "_owner_alive", return_value=True
+    ), patch.object(asyncio, "open_connection", connect), patch.object(
+        Adapter, "start", side_effect=AssertionError("second boot")
+    ):
+        monkeypatch.setenv("TEST_ROUTE_TOKEN", "wrong")
+        assert cli.main([*args, "--dir", str(project_dir)]) != 0
+        assert mgr.adapters["n"].routing.model_dump() == _split(6)
+        assert load_state(project_dir).adapters["n"].routing_config == _split(80)
+        monkeypatch.setenv("TEST_ROUTE_TOKEN", "test-only")
+        assert cli.main([*args, "--dir", str(project_dir)]) == 0
+    routing = mgr.adapters["n"].routing
+    assert (routing.model_dump() if routing else None) == expected
+    assert mgr.state.adapters["n"].routing_config == expected
+    assert load_state(project_dir).adapters["n"].routing_config == expected
