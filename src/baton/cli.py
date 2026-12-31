@@ -1016,8 +1016,18 @@ async def _cmd_unslot(args: argparse.Namespace) -> int:
     if status != 200:
         print(f"Error: /backend returned {status}: {body}", file=sys.stderr)
         return 1
-    _mark_node_mocked(existing, circuit, node)
-    save_state(existing, args.dir)
+    # Another unslot may have committed while we awaited the adapter.
+    # Lock a stable file because save_state replaces the snapshot inode.
+    import fcntl
+
+    with (ensure_baton_dir(args.dir) / "state.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = load_state(args.dir)
+        if current is None or current.owner_pid != existing.owner_pid:
+            print("Error: circuit changed during unslot", file=sys.stderr)
+            return 1
+        _mark_node_mocked(current, circuit, node)
+        save_state(current, args.dir)
     print(f"Unslotted '{node.name}' -> mock on 127.0.0.1:{mock_port}")
     return 0
 
