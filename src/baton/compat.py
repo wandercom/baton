@@ -205,10 +205,37 @@ class _Shape:
     limits: tuple[_Keys, ...] = ()
     accepts_empty: bool = True
     literal: str | None = None
+    simple_object: bool = True
     sources: frozenset[int] = frozenset()
 
     def allows(self, name: str) -> bool:
         return all(limit.matches(name) for limit in self.limits)
+
+    def covers(self, other: _Shape, document: dict) -> bool:
+        """Check containment only for fully modeled object constraints."""
+        if not self.simple_object or self.kind not in (None, "object"):
+            return False
+        if other.kind not in (None, "object") or (self.kind and not other.kind):
+            return False
+        if not self.required <= other.required:
+            return False
+        if self.limits:
+            # A finite bound on the candidate lets us check every possible key.
+            bound = next((limit for limit in other.limits if not limit.patterns), None)
+            if bound is None or any(
+                other.allows(name) and not self.allows(name) for name in bound.names
+            ):
+                return False
+        for name, constraints in self.properties.items():
+            if not other.allows(name):
+                continue
+            offered = {_schema_key(c, document) for c in other.properties.get(name, [])}
+            for constraint in constraints:
+                if constraint is True or constraint == {}:
+                    continue
+                if _schema_key(constraint, document) not in offered:
+                    return False
+        return True
 
     def possible_object(self) -> bool:
         if any(not self.allows(name) for name in self.required):
@@ -242,6 +269,7 @@ class _Shape:
             limits=self.limits + other.limits,
             accepts_empty=self.accepts_empty and other.accepts_empty,
             literal=self.literal or other.literal,
+            simple_object=self.simple_object and other.simple_object,
             sources=self.sources | other.sources,
         )
 
@@ -283,6 +311,18 @@ def _normalize_json(value: Any) -> Any:
     return value
 
 
+def _schema_key(schema: Any, document: dict) -> str:
+    """Compare inline schemas and bare local references in the same document."""
+    seen: set[int] = set()
+    while isinstance(schema, dict) and schema.keys() == {"$ref"} and id(schema) not in seen:
+        seen.add(id(schema))
+        target = _resolve(document, schema["$ref"])
+        if target is None:
+            break
+        schema = target
+    return json.dumps(_normalize_json(schema), sort_keys=True)
+
+
 def _literal_shape(value: Any) -> _Shape:
     value = _normalize_json(value)
     kind = {
@@ -301,7 +341,7 @@ def _expand(
     if schema is False:
         return []
     if not isinstance(schema, dict) or id(schema) in active:
-        return [_Shape()]
+        return [_Shape(simple_object=schema is True)]
     active = active | {id(schema)}
     target = _resolve(document, schema.get("$ref", ""))
     if "$ref" in schema and str(document.get("openapi", "")).startswith("3.0."):
@@ -317,6 +357,15 @@ def _expand(
         patterns=tuple(schema.get("patternProperties", {})),
         accepts_empty=not schema.get("required") and not schema.get("minProperties"),
         evaluates_all="additionalProperties" in schema,
+        simple_object=(
+            schema.keys() <= {
+                "type", "properties", "required", "additionalProperties",
+                "unevaluatedProperties", "allOf", "$ref",
+            }
+            and isinstance(schema.get("additionalProperties", True), bool)
+            and isinstance(schema.get("unevaluatedProperties", True), bool)
+            and ("$ref" not in schema or isinstance(target, (dict, bool)))
+        ),
         sources=frozenset({id(schema)}) if schema.keys() - {"$ref"} else frozenset(),
     )
     # additionalProperties only sees declarations in this exact subschema.
@@ -344,12 +393,19 @@ def _expand(
             for branch in branches
         )
         choices = []
-        keys = [json.dumps(_normalize_json(m), sort_keys=True) for m in schema["oneOf"]]
+        keys = [_schema_key(m, document) for m in schema["oneOf"]]
         counts = Counter(keys)
-        for key, branch in zip(keys, branches):
+        for index, (key, branch) in enumerate(zip(keys, branches)):
             if counts[key] > 1:
                 continue
             for option in branch:
+                # A value matching another member too cannot select this one.
+                if any(
+                    sibling.covers(option, document)
+                    for i, siblings in enumerate(branches) if i != index
+                    for sibling in siblings
+                ):
+                    continue
                 option.accepts_empty &= empty_matches == 1
                 choices.append(option)
         shapes = _intersect(shapes, choices)

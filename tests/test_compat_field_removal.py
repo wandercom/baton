@@ -497,6 +497,27 @@ def test_unreachable_provider_alternative(tmp_path: Path, branch: dict):
     _assert_report(_check(tmp_path, "c"), {})
 
 
+@pytest.mark.parametrize("require_id", [False, True])
+def test_one_of_closed_subset(tmp_path: Path, require_id: bool):
+    narrow = {"properties": {"tag": {}}, "additionalProperties": False}
+    wide = {"properties": {"tag": {}, "id": {}}, "additionalProperties": False}
+    if require_id:
+        wide["required"] = ["id"]
+    provider = {"type": "object", "properties": {"id": {}}, "oneOf": [narrow, wide]}
+    _write(tmp_path, "c", {"/x": {"type": "object", "required": ["id"]}})
+    _write(tmp_path, "p", {"/x": provider})
+    expected = {("c", "GET", "/x"): ["id"]} if require_id else {}
+    _assert_report(_check(tmp_path, "c"), expected)
+
+
+def test_one_of_equivalent_client_reference(tmp_path: Path):
+    branch = _closed("tag", "string")
+    client = {"oneOf": [branch, _ITEM, _closed("id", "string")]}
+    _write(tmp_path, "c", {"/x": client}, item=branch)
+    _write(tmp_path, "p", {"/x": _object("tag")})
+    _assert_report(_check(tmp_path, "c"), {("c", "GET", "/x"): ["id"]})
+
+
 @pytest.mark.parametrize(
     "constraint",
     [
