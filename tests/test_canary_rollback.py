@@ -157,6 +157,51 @@ def test_pending_timer_after_apply(project_dir, change):
         rollout.check(replacement, [EventType.FAILURE_DETECTED], running=False)
 
 
+@pytest.mark.parametrize("other_port", [19600, 19601])
+@pytest.mark.parametrize(("latency", "errors"), [(600, 0), (100, 2)])
+def test_pending_rollback_after_other_node_apply(project_dir, other_port, latency, errors):
+    manager = LifecycleManager(project_dir)
+
+    def apply(port):
+        config = CircuitConfig(
+            nodes=[NodeSpec(name="api", port=19500), NodeSpec(name="other", port=port)],
+            routing={"api": _route()},
+        )
+        with (
+            patch.object(Adapter, "start"),
+            patch.object(AdapterControlServer, "start"),
+            patch("baton.audit_sidecar.AuditSidecar.start"),
+            patch("baton.lifecycle.create_span_exporter", return_value=None),
+        ):
+            asyncio.run(manager.apply(config))
+        return manager.adapters["api"]
+
+    original = apply(19600)
+    controller = CanaryController(
+        original, "api", manager, project_dir=project_dir, eval_interval=0,
+    )
+    timer = controller.run()
+    try:
+        timer.send(None)
+        _samples(original, [latency] * 20, errors=errors)
+        current = apply(other_port)
+        assert (current is original) == (other_port == 19600)
+        assert current.routing == _route()
+        with pytest.raises(StopIteration):
+            timer.send(None)
+    finally:
+        timer.close()
+
+    assert not controller.is_running
+    assert controller.outcome == "rolled_back"
+    assert current.routing == _route(weight=0)
+    saved = load_state(project_dir)
+    assert saved is not None
+    assert saved.adapters["api"].routing_config == _route(weight=0).model_dump(mode="json")
+    assert _draws(current) == [(HOST, 39500)] * 100
+    assert [event["type"] for event in read_jsonl(project_dir, EVENTS_FILE)] == ROLLBACK
+
+
 def test_renamed_stable_server_errors(project_dir):
     rollout = Rollout(project_dir, _route())
     rollout.manager.set_routing("api", _route("base"))

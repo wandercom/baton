@@ -305,10 +305,11 @@ class CanaryController:
         self._outcome = ""
         # apply() can replace the adapter while the evaluation timer sleeps.
         adapters = getattr(self._lifecycle, "adapters", None)
-        if isinstance(adapters, dict) and adapters.get(self._node_name) is not self._adapter:
+        adapter = adapters.get(self._node_name) if isinstance(adapters, dict) else self._adapter
+        if adapter is None:
             return
 
-        routing = self._adapter.routing
+        routing = adapter.routing
         if routing is None or routing.locked or routing.strategy != RoutingStrategy.CANARY:
             return
 
