@@ -81,6 +81,7 @@ class LifecycleManager:
         self._adapters: dict[str, Adapter] = {}
         self._controls: dict[str, AdapterControlServer] = {}
         self._process_mgr = ProcessManager()
+        self._swapping: set[str] = set()
         self._circuit: CircuitSpec | None = None
         self._state: CircuitState | None = None
         self._span_exporter: SpanExporter | None = None
@@ -296,6 +297,7 @@ class LifecycleManager:
         if self._state:
             self._state.adapters[node_name] = AdapterState(
                 node_name=node_name,
+                routing_config=adapter.routing.model_dump() if adapter.routing else None,
                 status=NodeStatus.ACTIVE,
                 adapter_pid=0,
                 service=ServiceSlot(
@@ -342,6 +344,19 @@ class LifecycleManager:
         if adapter.routing and adapter.routing.locked:
             raise RuntimeError(f"Cannot swap in '{node_name}': routing config is locked")
 
+        # Each node has one temporary process name. Reserve it before startup yields.
+        if node_name in self._swapping:
+            raise RuntimeError(f"Swap already in progress for '{node_name}'")
+        self._swapping.add(node_name)
+        try:
+            await self._swap(adapter, node_name, command, env, validate)
+        finally:
+            self._swapping.remove(node_name)
+
+    async def _swap(
+        self, adapter: Adapter, node_name: str, command: str,
+        env: dict[str, str] | None, validate: bool,
+    ) -> None:
         old_pid = self._process_mgr.get_pid(node_name)
 
         node = adapter.node
@@ -354,35 +369,48 @@ class LifecycleManager:
 
         # Start new process under a temp name
         temp_name = f"{node_name}__swap"
+        if temp_name in self._adapters:
+            # A leading underscore is reserved by the node name schema.
+            temp_name = f"_{temp_name}"
         info = await self._process_mgr.start(
             temp_name, command, env=env,
             log_handler=self._log_collector.handler if self._log_collector else None,
         )
-        await asyncio.sleep(0.5)
+        draining = False
+        try:
+            await asyncio.sleep(0.5)
 
-        # Runtime interface validation (if node has a contract)
-        if validate and node.contract and node.proxy_mode == "http":
-            from baton.compat import validate_service_runtime
-            validation = await validate_service_runtime(
-                "127.0.0.1", service_port,
-                node.contract, base_dir=self.project_dir,
-            )
-            if not validation.compatible:
+            # Runtime interface validation (if node has a contract)
+            if validate and node.contract and node.proxy_mode == "http":
+                from baton.compat import validate_service_runtime
+                validation = await validate_service_runtime(
+                    "127.0.0.1", service_port,
+                    node.contract, base_dir=self.project_dir,
+                )
+                if not validation.compatible:
+                    issues_str = "; ".join(i.detail for i in validation.issues)
+                    record_event(
+                        self.project_dir, EventType.VALIDATION_FAILED, node_name,
+                        detail=f"swap validation failed: {issues_str}",
+                    )
+                    raise ValueError(
+                        f"Service failed interface validation for [{node_name}]: {issues_str}"
+                    )
+
+            # Routing can be locked during startup or while connections drain.
+            if adapter.routing and adapter.routing.locked:
+                raise RuntimeError(f"Cannot swap in '{node_name}': routing config is locked")
+
+            draining = True
+            await adapter.drain(timeout=10.0)
+            adapter.set_backend(BackendTarget(host="127.0.0.1", port=service_port))
+        except (Exception, asyncio.CancelledError):
+            if draining:
+                adapter.resume()
+            # A newly added node may have taken the candidate's name.
+            if self._process_mgr.processes.get(temp_name) is info:
                 await self._process_mgr.stop(temp_name)
-                issues_str = "; ".join(i.detail for i in validation.issues)
-                record_event(
-                    self.project_dir, EventType.VALIDATION_FAILED, node_name,
-                    detail=f"swap validation failed: {issues_str}",
-                )
-                raise ValueError(
-                    f"Service failed interface validation for [{node_name}]: {issues_str}"
-                )
-
-        # Drain old connections
-        await adapter.drain(timeout=10.0)
-
-        # Swap backend
-        adapter.set_backend(BackendTarget(host="127.0.0.1", port=service_port))
+            raise
 
         # Stop old process
         if old_pid is not None:
@@ -395,6 +423,7 @@ class LifecycleManager:
         if self._state:
             self._state.adapters[node_name] = AdapterState(
                 node_name=node_name,
+                routing_config=adapter.routing.model_dump() if adapter.routing else None,
                 status=NodeStatus.ACTIVE,
                 service=ServiceSlot(
                     command=command,
@@ -418,12 +447,13 @@ class LifecycleManager:
         if adapter is None:
             raise ValueError(f"Node '{node_name}' not found in running circuit")
 
-        await self._process_mgr.stop(node_name)
         adapter.set_backend(BackendTarget())
+        await self._process_mgr.stop(node_name)
 
         if self._state:
             self._state.adapters[node_name] = AdapterState(
                 node_name=node_name,
+                routing_config=adapter.routing.model_dump() if adapter.routing else None,
                 status=NodeStatus.LISTENING,
             )
             if node_name in self._state.live_nodes:
@@ -742,7 +772,10 @@ class LifecycleManager:
         current_state = load_state(self.project_dir)
         desired_spec = config.to_circuit_spec()
 
-        actions = _compute_convergence_actions(config, desired_spec, current_state, self._circuit)
+        actions = _compute_convergence_actions(
+            config, desired_spec, current_state, self._circuit,
+            live_routing={name: adapter.routing for name, adapter in self._adapters.items()},
+        )
 
         for action_type, data in actions:
             if action_type == "boot":
@@ -1045,6 +1078,7 @@ def _compute_convergence_actions(
     desired: CircuitSpec,
     current_state: CircuitState | None,
     current_circuit: CircuitSpec | None,
+    live_routing: dict[str, RoutingConfig | None] | None = None,
 ) -> list[tuple[str, dict]]:
     """Compute the actions needed to converge from current state to desired config.
 
@@ -1117,7 +1151,9 @@ def _compute_convergence_actions(
             continue
         current_routing = adapter_state.routing_config
         desired_dump = desired_routing.model_dump()
-        if current_routing != desired_dump:
+        # Control requests can change live routing without updating saved state.
+        live = (live_routing or {}).get(node_name, desired_routing)
+        if current_routing != desired_dump or live != desired_routing:
             actions.append(("update_routing", {
                 "node_name": node_name,
                 "routing_config": desired_routing,
@@ -1128,6 +1164,8 @@ def _compute_convergence_actions(
         name for name, a in current_state.adapters.items()
         if a.routing_config is not None
     }
+    if live_routing:
+        current_routed.update(name for name, route in live_routing.items() if route is not None)
     desired_routed = set(config.routing.keys())
     for node_name in current_routed - desired_routed:
         actions.append(("clear_routing", {"node_name": node_name}))

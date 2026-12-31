@@ -185,6 +185,10 @@ class Adapter:
         if self._routing and self._routing.locked:
             raise RuntimeError("Cannot set backend: routing config is locked")
         self._backend = target
+        self.resume()
+
+    def resume(self) -> None:
+        """Resume accepting connections after a drain."""
         self._draining = False
         self._drain_event.clear()
 
