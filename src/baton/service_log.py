@@ -8,6 +8,7 @@ fingerprints in log output.
 from __future__ import annotations
 
 import codecs
+import hashlib
 import io
 import json
 import os
@@ -16,6 +17,7 @@ import time
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import BinaryIO
 
 from baton.state import BATON_DIR, append_jsonl, read_jsonl
 
@@ -148,10 +150,7 @@ class ServiceLogCollector:
     ) -> Iterator[dict]:
         """Yield recent records, then wait for and yield newly appended records."""
         path = Path(project_dir) / BATON_DIR / LOGS_FILE
-        try:
-            snapshot = path.stat()
-        except FileNotFoundError:
-            snapshot = None
+        snapshot = _history_snapshot(path)
 
         def records() -> Iterator[dict]:
             for line in _follow_lines(path, snapshot, last_n, poll_interval):
@@ -165,9 +164,32 @@ class ServiceLogCollector:
         return records()
 
 
+def _prefix_chunks(stream: BinaryIO, size: int) -> Iterator[bytes]:
+    """Read only up to the startup boundary, even if the writer keeps appending."""
+    while size:
+        data = stream.read(min(size, io.DEFAULT_BUFFER_SIZE))
+        if not data:
+            break
+        size -= len(data)
+        yield data
+
+
+def _history_snapshot(path: Path) -> tuple[os.stat_result, bytes] | None:
+    """Fingerprint the saved prefix without retaining the entire log in memory."""
+    try:
+        with open(path, "rb") as stream:
+            snapshot = os.fstat(stream.fileno())
+            digest = hashlib.sha256()
+            for data in _prefix_chunks(stream, snapshot.st_size):
+                digest.update(data)
+            return snapshot, digest.digest()
+    except FileNotFoundError:
+        return None
+
+
 def _follow_lines(
     path: Path,
-    snapshot: os.stat_result | None,
+    snapshot: tuple[os.stat_result, bytes] | None,
     last_n: int | None,
     poll_interval: float,
 ) -> Iterator[str]:
@@ -181,12 +203,6 @@ def _follow_lines(
             time.sleep(poll_interval)
 
     with log_file:
-        remaining = 0
-        if snapshot is not None:
-            current = os.fstat(log_file.fileno())
-            if os.path.samestat(snapshot, current) and current.st_size >= snapshot.st_size:
-                remaining = snapshot.st_size
-
         # Read byte counts against the snapshot, but keep the text stream's
         # encoding and decoder state across the boundary and temporary EOFs.
         decoder = codecs.getincrementaldecoder(log_file.encoding)(log_file.errors)
@@ -212,14 +228,25 @@ def _follow_lines(
             return lines
 
         history: list[str] = []
-        while remaining:
-            data = log_file.buffer.read1(min(remaining, io.DEFAULT_BUFFER_SIZE))
-            if not data:
-                break
-            remaining -= len(data)
-            lines = complete_lines(data)
-            if last_n != 0:
-                history.extend(lines)
+        if snapshot is not None:
+            saved, expected = snapshot
+            current = os.fstat(log_file.fileno())
+            if os.path.samestat(saved, current) and current.st_size >= saved.st_size:
+                digest = hashlib.sha256()
+                for data in _prefix_chunks(log_file.buffer, saved.st_size):
+                    digest.update(data)
+                    lines = complete_lines(data)
+                    if last_n != 0:
+                        history.extend(lines)
+
+                # A truncate and rewrite can preserve both inode and size.
+                # Discard even partial characters and replay the new file as live.
+                if digest.digest() != expected:
+                    log_file.buffer.seek(0)
+                    decoder.reset()
+                    pending.clear()
+                    ended_cr = False
+                    history.clear()
 
         if last_n:
             history = history[-last_n:]

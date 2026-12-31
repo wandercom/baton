@@ -250,7 +250,7 @@ def encoded_log(baton_dir, monkeypatch, request):
     _default_encoding(monkeypatch, path, request.param)
 
     def write_blank_and_record():
-        with path.open("a") as stream:
+        with path.open("a", encoding=request.param) as stream:
             stream.write("\u00a0\n")
         assert path.read_bytes() == "\u00a0\n".encode(request.param)
         ServiceLogCollector(baton_dir.parent).handler("a", "stderr", "after")
@@ -305,6 +305,45 @@ def test_archive_before_first_iteration(baton_dir, monkeypatch):
         ServiceLogCollector(root).handler("a", "stderr", "fresh")
 
     assert _polls(monkeypatch, records, recreate) == [[], ["fresh"]]
+
+
+def test_same_size_replacement_before_first_iteration(baton_dir, monkeypatch):
+    path = baton_dir / LOGS_FILE
+    line = b'{"message": "repeat"}\n'
+    path.write_bytes(line)
+    records = ServiceLogCollector.follow_history(baton_dir.parent, last_n=0)
+
+    # Even identical bytes are live when the path points to a new file.
+    path.rename(baton_dir / "service_logs.previous")
+    path.write_bytes(line)
+    assert _polls(monkeypatch, records, None) == [["repeat"], []]
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_truncate_and_regrow_before_first_iteration(baton_dir, monkeypatch, extra):
+    path = baton_dir / LOGS_FILE
+    path.write_bytes(b'{"message": "saved"}\n')
+    original = path.stat()
+    records = ServiceLogCollector.follow_history(baton_dir.parent, last_n=0)
+
+    with path.open("wb") as stream:
+        stream.write(b'{"message": "fresh"}\n')
+        if extra:
+            stream.write(b'{"message": "another"}\n')
+    assert os.path.samestat(original, path.stat())
+    expected = ["fresh", "another"] if extra else ["fresh"]
+    assert _polls(monkeypatch, records, None) == [expected, []]
+
+
+def test_regrown_log_resets_partial_character_and_history(baton_dir, monkeypatch):
+    path = baton_dir / LOGS_FILE
+    _default_encoding(monkeypatch, path, "utf-8")
+    path.write_bytes(b'{"message": "old"}\n{"message": "old"}\n{"message": "x')
+    records = ServiceLogCollector.follow_history(baton_dir.parent, last_n=1)
+
+    # The old byte boundary now falls between the two bytes of é.
+    path.write_bytes(b'{"message": "one"}\n{"message": "two"}\n{"message": "\xc3\xa9"}\n')
+    assert _polls(monkeypatch, records, None) == [["one", "two", "é"], []]
 
 
 def test_cli_archive_before_first_iteration(baton_dir, monkeypatch, capsys):
