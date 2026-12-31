@@ -12,13 +12,15 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Protocol
 
-from baton.adapter import Adapter, AdapterMetrics
+from baton.adapter import Adapter
 from baton.dora import EventType, record_event
 from baton.schemas import CircuitState, RoutingConfig, RoutingStrategy, RoutingTarget
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_PROMOTE_STEPS = [10, 25, 50, 100]
+
+_Endpoint = tuple[str, int]
 
 
 def centroid_select(candidates: dict[str, tuple[float, float, float]]) -> str | None:
@@ -77,14 +79,14 @@ class CanaryLifecycle(Protocol):
     def set_routing(self, node_name: str, config: RoutingConfig) -> None: ...
 
 
-def _unique_target(routing: RoutingConfig, endpoint: tuple[str, int]) -> RoutingTarget | None:
+def _unique_target(routing: RoutingConfig, endpoint: _Endpoint) -> RoutingTarget | None:
     matches = [t for t in routing.targets if (t.host, t.port) == endpoint]
     return matches[0] if len(matches) == 1 else None
 
 
 def _rollout_endpoints(
     routing: RoutingConfig | None,
-) -> tuple[tuple[str, int], tuple[str, int]] | None:
+) -> tuple[_Endpoint | None, _Endpoint] | None:
     if routing is None or routing.strategy != RoutingStrategy.CANARY:
         return None
 
@@ -93,6 +95,9 @@ def _rollout_endpoints(
     stable = next((t for t in others if t.name == "stable"), None)
     if stable is None and len(others) == 1:
         stable = others[0]
+    if canary is not None and not others:
+        # The missing-stable contract still requires the original canary.
+        return None, (canary.host, canary.port)
     if stable is None or canary is None:
         return None
 
@@ -182,7 +187,6 @@ class CanaryController:
             return
         target_metrics = self._adapter.target_metrics
         canary_m = target_metrics.get("canary")
-        stable_m = target_metrics.get("stable")
 
         if canary_m is None:
             logger.debug(f"[{self._node_name}] No canary metrics yet, skipping")
@@ -239,8 +243,32 @@ class CanaryController:
                 return t.weight
         return 0
 
+    def _matching_targets(
+        self, routing: RoutingConfig,
+    ) -> tuple[RoutingTarget | None, RoutingTarget] | None:
+        """Resolve the original endpoints on the live, writable canary route."""
+        if routing.locked or routing.strategy != RoutingStrategy.CANARY or self._endpoints is None:
+            return None
+        stable_endpoint, canary_endpoint = self._endpoints
+        canary = _unique_target(routing, canary_endpoint)
+        if canary is None or canary.name != "canary":
+            return None
+        stable = _unique_target(routing, stable_endpoint) if stable_endpoint else None
+        return stable, canary
+
     def _promote(self) -> None:
         """Advance canary to the next weight step."""
+        routing = self._adapter.routing
+        if routing is None:
+            return
+        targets = self._matching_targets(routing)
+        if targets is None:
+            logger.error(f"[{self._node_name}] Cannot promote outside the original canary route")
+            return
+        stable, canary = targets
+        if stable is None:
+            logger.error(f"[{self._node_name}] Missing original stable endpoint")
+            return
         current = self._get_current_canary_weight()
 
         # Find next step > current weight
@@ -262,21 +290,8 @@ class CanaryController:
                 )
             return
 
-        # Get current routing targets to preserve host/port info
-        routing = self._adapter.routing
-        if routing is None:
-            return
-
-        stable_target = None
-        canary_target = None
-        for t in routing.targets:
-            if t.name == "stable":
-                stable_target = t
-            elif t.name == "canary":
-                canary_target = t
-
-        if stable_target is None or canary_target is None:
-            logger.error(f"[{self._node_name}] Missing stable/canary targets in routing config")
+        if stable.name != "stable":
+            logger.error(f"[{self._node_name}] Missing stable target in routing config")
             return
 
         config = RoutingConfig(
@@ -284,14 +299,14 @@ class CanaryController:
             targets=[
                 RoutingTarget(
                     name="stable",
-                    host=stable_target.host,
-                    port=stable_target.port,
+                    host=stable.host,
+                    port=stable.port,
                     weight=100 - next_weight,
                 ),
                 RoutingTarget(
                     name="canary",
-                    host=canary_target.host,
-                    port=canary_target.port,
+                    host=canary.host,
+                    port=canary.port,
                     weight=next_weight,
                 ),
             ],
@@ -316,20 +331,17 @@ class CanaryController:
         if not self._refresh_adapter():
             return
         routing = self._adapter.routing
-        if routing is None or routing.locked or routing.strategy != RoutingStrategy.CANARY:
+        if routing is None:
             return
-
-        # Preserve the canary-only contract without claiming a routing write.
-        if len(routing.targets) == 1 and routing.targets[0].name == "canary":
-            logger.error(f"[{self._node_name}] No stable target found for rollback")
-            self._outcome = "rolled_back"
+        targets = self._matching_targets(routing)
+        if targets is None:
             return
-
-        if self._endpoints is None:
-            return
-        stable = _unique_target(routing, self._endpoints[0])
-        canary = _unique_target(routing, self._endpoints[1])
-        if stable is None or canary is None or canary.name != "canary":
+        stable, canary = targets
+        if stable is None:
+            # Preserve the canary-only contract without claiming a routing write.
+            if len(routing.targets) == 1:
+                logger.error(f"[{self._node_name}] No stable target found for rollback")
+                self._outcome = "rolled_back"
             return
 
         config = RoutingConfig(

@@ -5,6 +5,7 @@ import json
 import random
 from contextlib import asynccontextmanager
 from functools import wraps
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -22,7 +23,7 @@ from baton.schemas import (
     RoutingStrategy,
     RoutingTarget,
 )
-from baton.state import load_state, read_jsonl
+from baton.state import BATON_DIR, STATE_FILE, load_state, read_jsonl
 
 
 HOST = "127.0.0.1"
@@ -333,6 +334,39 @@ async def test_canary_only_keeps_missing_stable_contract(start, caplog):
 
 
 @_run_async
+async def test_canary_only_from_start_keeps_missing_stable_contract(start, caplog):
+    route = RoutingConfig(
+        strategy=RoutingStrategy.CANARY,
+        targets=[RoutingTarget(name="canary", port=39501, weight=100)],
+    )
+    mgr, controller = await start(route)
+    _samples(mgr.adapters["api"], [600] * 20)
+    async with _timers(controller) as tick:
+        await tick()
+        assert any(record.levelname == "ERROR" for record in caplog.records)
+        _check(mgr, controller, route, [FAILURE], "rolled_back")
+
+
+@pytest.mark.parametrize("change", ["canary host", "canary port"])
+@pytest.mark.parametrize("latency, errors", [(600, 0), (100, 2)])
+@_run_async
+async def test_canary_only_replacement_cannot_report_rollback(start, change, latency, errors):
+    mgr, controller = await start()
+    replacement = _unsafe("stable", change).targets[1]
+    route = RoutingConfig(
+        strategy=RoutingStrategy.CANARY,
+        targets=[replacement.model_copy(update={"weight": 100})],
+    )
+    mgr.set_routing("api", route)
+    _samples(mgr.adapters["api"], [latency] * 20, errors=errors)
+    async with _timers(controller, 2) as tick:
+        await tick()
+        assert not controller.is_running
+        _check(mgr, controller, route, [FAILURE])
+        assert _draws(mgr.adapters["api"]) == [(replacement.host, replacement.port)] * 100
+
+
+@_run_async
 async def test_write_rejected_after_detection(start):
     mgr, controller = await start()
     _samples(mgr.adapters["api"], [600] * 20)
@@ -342,6 +376,83 @@ async def test_write_rejected_after_detection(start):
         write.assert_called_once()
         assert not controller.is_running
         _check(mgr, controller, _route(), [FAILURE])
+
+
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("latency, pct", [(600, 0), (500, 25)])
+@_run_async
+async def test_failed_state_replace_restores_route_and_samples(start, latency, pct, linked):
+    mgr, controller = await start()
+    adapter = mgr.adapters["api"]
+    windows = {"stable": [900] * 30, "canary": [100] * 19 + [latency]}
+    for target, samples in windows.items():
+        _samples(adapter, samples, target)
+    before = mgr.state.model_copy(deep=True)
+    path = mgr.project_dir / BATON_DIR / STATE_FILE
+    if linked:
+        saved = path.rename(path.with_name("saved.json"))
+        path.symlink_to(saved.name)
+
+    def fail_replace(source, destination):
+        assert destination == (path.resolve() if linked else path)
+        assert adapter.routing == _route(pct=pct)
+        assert adapter.target_metrics == {}
+        assert mgr.state.adapters["api"].routing_config == adapter.routing.model_dump()
+        raise OSError("state replacement failed")
+
+    async with _timers(controller) as tick:
+        with patch.object(Path, "replace", autospec=True, side_effect=fail_replace) as replace:
+            await tick()
+        replace.assert_called_once()
+        assert controller.is_running == (pct != 0)
+        _check(mgr, controller, _route(), [FAILURE] if pct == 0 else [])
+        assert mgr.state == before
+        assert load_state(mgr.project_dir) == before
+        assert path.is_symlink() == linked
+        _check_samples(adapter, windows)
+
+
+@pytest.mark.parametrize("change", [
+    "header", "weighted", "stable host", "stable port", "canary host", "canary port",
+    "duplicate stable", "duplicate canary", "replacement at 100%",
+])
+@_run_async
+async def test_healthy_replacement_after_reboot_cannot_promote(start, change):
+    mgr, controller = await start()
+    retired = mgr.adapters["api"]
+    if change == "replacement at 100%":
+        route = _route(pct=100)
+        route.targets[1] = RoutingTarget(name="canary", port=39503, weight=100)
+    else:
+        route = _unsafe("stable", change)
+    async with _timers(controller, 2) as tick:
+        await mgr.apply(_config(route, other_port=19601))
+        live = mgr.adapters["api"]
+        assert live is not retired
+        _samples(live, [500] * 20)
+        with patch.object(mgr, "set_routing", wraps=mgr.set_routing) as write:
+            await tick()
+            write.assert_not_called()
+        _check(mgr, controller, route, [])
+        _check_samples(live, {"canary": [500] * 20})
+
+
+@_run_async
+async def test_healthy_original_endpoints_after_reboot_promote_once(start):
+    mgr, controller = await start()
+    retired = mgr.adapters["api"]
+    route = _route(extra=STANDBY)
+    route.targets.reverse()
+    async with _timers(controller, 2) as tick:
+        await mgr.apply(_config(route, other_port=19601))
+        live = mgr.adapters["api"]
+        assert live is not retired
+        _samples(live, [500] * 20)
+        with patch.object(mgr, "set_routing", wraps=mgr.set_routing) as write:
+            await tick()
+            write.assert_called_once()
+        _check(mgr, controller, _route(pct=25), [PROMOTE])
+        assert live.target_metrics == {}
 
 
 @_run_async
