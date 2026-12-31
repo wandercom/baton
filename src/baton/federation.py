@@ -140,17 +140,21 @@ async def _read_response(stream: asyncio.StreamReader, *, allow_transformed: boo
     reader = _ResponseReader(stream)
     while True:
         line = await reader.line()
-        status = re.fullmatch(rb"HTTP/1\.[01] ([0-9]{3})(?: [\t -~\x80-\xff]*)?\r\n", line)
+        status = re.fullmatch(rb"(HTTP/1\.[01]) ([0-9]{3})(?: [\t -~\x80-\xff]*)?\r\n", line)
         if not status:
             raise ValueError("Invalid HTTP status")
-        code = int(status[1])
+        version, code = status[1], int(status[2])
         if code == 200 or (allow_transformed and code == 203):
             break
         if not 100 <= code < 200 or code == 101:
             raise ValueError(f"Unexpected HTTP status {code}")
-        await _read_headers(reader)
+        interim = await _read_headers(reader)
+        if b"transfer-encoding" in interim or b"content-length" in interim:
+            raise ValueError("Unexpected body framing on informational response")
 
     headers = await _read_headers(reader)
+    if version == b"HTTP/1.0" and b"transfer-encoding" in headers:
+        raise ValueError("Transfer-Encoding is invalid in HTTP/1.0")
     lengths = headers.get(b"content-length", [])
     transfer = _codings(headers, b"transfer-encoding")
     content = _codings(headers, b"content-encoding")

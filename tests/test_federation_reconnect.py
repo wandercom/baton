@@ -227,6 +227,60 @@ def test_chunked_success_clears_streak(rounds, reply):
     run.step()
 
 
+@pytest.mark.parametrize("reply", [
+    (b"HTTP/1.0 ", b'200 OK\r\nTransfer-Encoding: chunked\r\n\r\nc\r\n{"ok": true}\r\n0\r\n\r\n'),
+    _CHUNKED.replace(_STATUS, b"HTTP/1.0 "),
+    b"HTTP/1.0 200 OK\r\ntRaNsFeR-EnCoDiNg: identity\r\n\r\n" + _ACK,
+    b"HTTP/1.1 103 Early Hints\r\n\r\n" + _CHUNKED.replace(_STATUS, b"HTTP/1.0 "),
+    b"HTTP/1.0 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n" + _SUCCESS,
+], ids=["split", "whole", "identity", "after-hints", "interim"])
+def test_http10_transfer_encoding_does_not_restore(rounds, reply):
+    run = rounds(endpoint="http://a:9000")
+    run.outage()
+    state = run.step(reply)
+    assert run.manager._consecutive_failures["a"] == 3
+    assert run.gets == []
+    assert state.live_nodes == []
+
+
+@pytest.mark.parametrize("reply", [
+    (_STATUS, b'200 OK\r\nTransfer-Encoding: chunked\r\n\r\nc\r\n{"ok": true}\r\n0\r\n\r\n'),
+    b"HTTP/1.1 103 Early Hints\r\n\r\n" + _CHUNKED,
+    _SUCCESS.replace(_STATUS, b"HTTP/1.0 "),
+    b"HTTP/1.0 200 OK\r\n\r\n" + _ACK,
+    _response(zlib.compress(_ACK), b"Content-Encoding: deflate\r\n").replace(_STATUS, b"HTTP/1.0 "),
+], ids=["http11-chunked", "after-hints", "http10-length", "http10-close", "http10-deflate"])
+def test_valid_relay_framing_restores_peer(rounds, reply):
+    run = rounds(endpoint="http://a:9000")
+    run.outage()
+    _assert_nodes(run.step(reply, success=True), "fern")
+    assert run.manager._consecutive_failures["a"] == 0
+    assert run.gets == ["a"]
+
+
+@pytest.mark.parametrize("interim", [
+    b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n",
+    b"HTTP/1.1 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\n",
+], ids=["length", "transfer"])
+def test_informational_body_framing_does_not_restore(rounds, interim):
+    run = rounds(endpoint="http://a:9000")
+    run.outage()
+    run.step(interim + _CHUNKED)
+    assert run.gets == []
+
+
+def test_http10_transfer_encoding_does_not_replace_cached_nodes(rounds):
+    run = rounds(endpoint="http://a:9000")
+    _assert_nodes(run.step(_SUCCESS, success=True), "fern")
+    nodes = run.nodes("reed").replace(_STATUS, b"HTTP/1.0 ")
+    _, body = _split_body(nodes)
+    headers = b"HTTP/1.0 200 OK\r\nTransfer-Encoding: identity\r\ntransfer-encoding: , ChUnKeD\r\n\r\n"
+    chunks = f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n"
+    _assert_nodes(run.step(_SUCCESS, success=True, nodes=(headers, chunks)), "fern")
+    assert run.pulls[-1] is None
+    _assert_nodes(run.step(_SUCCESS, success=True, nodes=nodes, end="held"), "reed")
+
+
 @pytest.mark.parametrize("end", ["held", "reset"])
 def test_stop_at_declared_length(rounds, end):
     run = rounds()
