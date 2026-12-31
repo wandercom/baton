@@ -404,6 +404,16 @@ class AdapterState(BaseModel):
     routing_config: dict | None = None
 
 
+class ControlEndpoint(BaseModel):
+    """Owner's bound address and client settings. Never store the bearer token."""
+
+    host: str
+    port: int
+    auth: bool = False
+    token_env: str = ""
+    tls_cert: str = ""
+
+
 class CircuitState(BaseModel):
     """Full runtime state -- persisted to .baton/state.json."""
 
@@ -413,6 +423,7 @@ class CircuitState(BaseModel):
     adapters: dict[str, AdapterState] = Field(default_factory=dict)
     mock_pid: int = 0
     custodian_pid: int = 0
+    control_endpoints: dict[str, ControlEndpoint] = Field(default_factory=dict)
     owner_pid: int = 0
     started_at: str = ""
     updated_at: str = ""

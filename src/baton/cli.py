@@ -704,20 +704,29 @@ async def _control_get(host: str, port: int, path: str) -> tuple[int, str]:
         writer.close()
 
 
-async def _control_post(host: str, port: int, path: str, payload: dict) -> tuple[int, str]:
+async def _control_post(
+    host: str, port: int, path: str, payload: dict, *, token: str = "", tls_cert: str = "",
+) -> tuple[int, str]:
     """Minimal HTTP/1.1 POST to an adapter control server. Returns (status, body)."""
     import json as _json
     body = _json.dumps(payload).encode("utf-8")
+    auth = f"Authorization: Bearer {token}\r\n" if token else ""
     req = (
         f"POST {path} HTTP/1.1\r\n"
         f"Host: {host}:{port}\r\n"
+        f"{auth}"
         f"Content-Type: application/json\r\n"
         f"Content-Length: {len(body)}\r\n"
         f"Connection: close\r\n"
         f"\r\n"
     ).encode("ascii") + body
 
-    reader, writer = await asyncio.open_connection(host, port)
+    if tls_cert:
+        import ssl
+        context = ssl.create_default_context(cafile=tls_cert)
+        reader, writer = await asyncio.open_connection(host, port, ssl=context)
+    else:
+        reader, writer = await asyncio.open_connection(host, port)
     try:
         writer.write(req)
         await writer.drain()
@@ -1231,6 +1240,43 @@ async def _cmd_route_canary(args: argparse.Namespace) -> int:
         return 0
 
 
+async def _route_owner(
+    directory: str | Path, operation: str, node: str = "", payload: dict | None = None,
+) -> int | None:
+    """Return None only when there is no running owner."""
+    from baton.lifecycle import running_manager
+
+    owner = running_manager(directory)
+    path = f"/routing/{operation}"
+    try:
+        if owner:
+            await owner._owner_route(node, path, payload or {})
+        else:
+            state = load_state(directory)
+            if state is None or not _owner_alive(state):
+                return None
+            name = next(iter(state.control_endpoints), "") if operation == "apply" else node
+            endpoint = state.control_endpoints.get(name)
+            if endpoint is None:
+                raise ValueError(f"No running control endpoint for '{name}'")
+            host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(endpoint.host, endpoint.host)
+            token = ""
+            if endpoint.auth:
+                token = os.environ.get(endpoint.token_env, "")
+                if not token or "\r" in token or "\n" in token:
+                    raise ValueError("Missing or invalid control token")
+            status, body = await _control_post(
+                host, endpoint.port, path, payload or {}, token=token, tls_cert=endpoint.tls_cert,
+            )
+            if status != 200:
+                raise ValueError(f"{path} returned {status}: {body}")
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print(f"Routing {operation} completed for '{node or 'circuit'}'")
+    return 0
+
+
 async def _cmd_route_set(args: argparse.Namespace) -> int:
     from baton.schemas import RoutingConfig, RoutingRule, RoutingStrategy, RoutingTarget
 
@@ -1269,34 +1315,41 @@ async def _cmd_route_set(args: argparse.Namespace) -> int:
     )
 
     remote = getattr(args, "remote", None)
-    if remote:
-        circuit = load_circuit(args.dir)
-        node = next((n for n in circuit.nodes if n.name == args.node), None)
-        if node is None:
-            print(f"Error: node '{args.node}' not found in circuit", file=sys.stderr)
-            return 1
-        remote_host, mgmt_port = _parse_remote(remote, node)
+    if not remote:
+        from baton.lifecycle import LifecycleManager, running_manager
+
+        mgr = running_manager(args.dir) or LifecycleManager(args.dir)
+        if mgr.adapters.get(args.node) is None:
+            result = await _route_owner(args.dir, "set", args.node, config.model_dump())
+            if result is not None:
+                return result
+            await mgr.up(mock=False)
         try:
-            status, body = await _control_post(
-                remote_host, mgmt_port, "/routing",
-                config.model_dump(),
-            )
-        except OSError as exc:
-            print(f"Error: remote /routing is unreachable: {exc}", file=sys.stderr)
+            mgr.set_routing(args.node, config)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
             return 1
-        if status != 200:
-            print(f"Error: remote /routing returned {status}: {body}", file=sys.stderr)
-            return 1
-        print(f"Routing config set for '{args.node}' via {remote_host}:{mgmt_port} (strategy: {args.strategy})")
+        print(f"Routing config set for '{args.node}' (strategy: {args.strategy})")
         return 0
 
-    from baton.lifecycle import LifecycleManager
-    mgr = LifecycleManager(args.dir)
-    existing = load_state(args.dir)
-    if existing is None or not _owner_alive(existing):
-        await mgr.up(mock=False)
-    mgr.set_routing(args.node, config)
-    print(f"Routing config set for '{args.node}' (strategy: {args.strategy})")
+    circuit = load_circuit(args.dir)
+    node = next((n for n in circuit.nodes if n.name == args.node), None)
+    if node is None:
+        print(f"Error: node '{args.node}' not found in circuit", file=sys.stderr)
+        return 1
+    remote_host, mgmt_port = _parse_remote(remote, node)
+    try:
+        status, body = await _control_post(
+            remote_host, mgmt_port, "/routing",
+            config.model_dump(),
+        )
+    except OSError as exc:
+        print(f"Error: remote /routing is unreachable: {exc}", file=sys.stderr)
+        return 1
+    if status != 200:
+        print(f"Error: remote /routing returned {status}: {body}", file=sys.stderr)
+        return 1
+    print(f"Routing config set for '{args.node}' via {remote_host}:{mgmt_port} (strategy: {args.strategy})")
     return 0
 
 
@@ -1323,15 +1376,15 @@ async def _cmd_route_unlock(args: argparse.Namespace) -> int:
 async def _cmd_route_clear(args: argparse.Namespace) -> int:
     from baton.lifecycle import LifecycleManager
 
+    result = await _route_owner(args.dir, "clear", args.node)
+    if result is not None:
+        return result
     mgr = LifecycleManager(args.dir)
     await mgr.up(mock=False)
-    adapter = mgr.adapters.get(args.node)
-    if adapter is None:
+    if args.node not in mgr.adapters:
         print(f"Node '{args.node}' not found", file=sys.stderr)
         return 1
-    adapter.clear_routing()
-    if mgr.state and args.node in mgr.state.adapters:
-        mgr.state.adapters[args.node].routing_config = None
+    mgr.clear_routing(args.node)
     print(f"Routing config cleared for '{args.node}'")
     return 0
 
@@ -1943,7 +1996,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 def _cmd_apply_dry_run(args: argparse.Namespace) -> int:
     """Show what baton apply would do without actually doing it."""
-    from baton.lifecycle import _compute_convergence_actions
+    from baton.lifecycle import _compute_convergence_actions, running_manager
 
     project_dir = Path(args.dir)
     config = load_circuit_config(project_dir)
@@ -1951,12 +2004,21 @@ def _cmd_apply_dry_run(args: argparse.Namespace) -> int:
     current_state = load_state(project_dir)
 
     # Load the previously-applied circuit spec (persisted in .baton/)
-    current_circuit = load_circuit_spec(project_dir)
+    owner = running_manager(project_dir)
+    current_circuit = owner._circuit if owner else load_circuit_spec(project_dir)
+    saved_only = not owner and current_state and _owner_alive(current_state)
+    if saved_only:
+        print("Preview checks saved state only. Live routing may differ.")
 
-    actions = _compute_convergence_actions(config, desired, current_state, current_circuit)
+    actions = _compute_convergence_actions(
+        config, desired, current_state, current_circuit, owner.adapters if owner else None,
+    )
 
     if not actions:
-        print("No changes needed. Circuit is already converged.")
+        if saved_only:
+            print("No changes to saved state.")
+        else:
+            print("No changes needed. Circuit is already converged.")
         return 0
 
     print("Convergence plan:")
@@ -2000,6 +2062,10 @@ def _cmd_apply_dry_run(args: argparse.Namespace) -> int:
 
 async def _cmd_apply(args: argparse.Namespace) -> int:
     """Apply declarative config -- converge desired vs running state."""
+    result = await _route_owner(args.dir, "apply")
+    if result is not None:
+        return result
+
     from baton.collapse import build_mock_server, compute_mock_backends
     from baton.lifecycle import LifecycleManager
 

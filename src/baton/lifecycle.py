@@ -9,6 +9,7 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from baton.adapter import Adapter, BackendTarget
 from baton.adapter_control import AdapterControlServer
@@ -21,6 +22,7 @@ from baton.schemas import (
     CircuitSpec,
     CircuitState,
     CollapseLevel,
+    ControlEndpoint,
     EdgePolicy,
     NodeRole,
     NodeStatus,
@@ -73,6 +75,14 @@ def _build_ssl_context(tls_config) -> "ssl.SSLContext | None":
     return None
 
 
+_running: WeakValueDictionary[Path, LifecycleManager] = WeakValueDictionary()
+
+
+def running_manager(project_dir: str | Path) -> LifecycleManager | None:
+    """Return the circuit owner when the CLI runs in the same process."""
+    return _running.get(Path(project_dir).resolve())
+
+
 class LifecycleManager:
     """Orchestrates the circuit lifecycle."""
 
@@ -103,6 +113,31 @@ class LifecycleManager:
     @property
     def state(self) -> CircuitState | None:
         return self._state
+
+    async def _start_control(self, adapter: Adapter, security: SecurityConfig) -> None:
+        node = adapter.node
+        control = AdapterControlServer(adapter, security=security, owner_route=self._owner_route)
+        await control.start()
+        self._controls[node.name] = control
+        if self._state:
+            self._state.control_endpoints[node.name] = ControlEndpoint(
+                host=node.host, port=node.management_port,
+                auth=security.control.auth, token_env=security.control.token_env,
+                tls_cert=control.tls_cert,
+            )
+
+    async def _owner_route(self, name: str, path: str, payload: dict) -> None:
+        if path == "/routing/apply":
+            config = load_circuit_config(self.project_dir)
+            if config.deploy.provider != "local":
+                raise ValueError("A running local owner cannot apply a non-local deployment")
+            if config.to_circuit_spec() != self._circuit:
+                raise ValueError("Restart the circuit to apply topology changes")
+            await self.apply(config)
+        elif path == "/routing/clear":
+            self.clear_routing(name)
+        else:
+            self.set_routing(name, RoutingConfig.model_validate(payload))
 
     async def up(self, mock: bool = True, adapter_host: str = "127.0.0.1") -> CircuitState:
         """Boot the circuit: start all adapters.
@@ -137,9 +172,7 @@ class LifecycleManager:
             await adapter.start()
             self._adapters[node.name] = adapter
 
-            control = AdapterControlServer(adapter, security=_up_config.security)
-            await control.start()
-            self._controls[node.name] = control
+            await self._start_control(adapter, _up_config.security)
 
             self._state.adapters[node.name] = AdapterState(
                 node_name=node.name,
@@ -151,6 +184,7 @@ class LifecycleManager:
             logger.warning("No ingress nodes defined. Consider adding --role ingress to entry-point nodes.")
 
         save_state(self._state, self.project_dir)
+        _running[self.project_dir.resolve()] = self
         logger.info(f"Circuit '{self._circuit.name}' is up with {len(self._adapters)} nodes")
         return self._state
 
@@ -207,9 +241,12 @@ class LifecycleManager:
 
         if self._state:
             self._state.adapters.clear()
+            self._state.control_endpoints.clear()
             self._state.updated_at = _now_iso()
             save_state(self._state, self.project_dir)
 
+        if running_manager(self.project_dir) is self:
+            del _running[self.project_dir.resolve()]
         logger.info("Circuit is down")
 
     async def slot(self, node_name: str, command: str, env: dict[str, str] | None = None, validate: bool = True, force: bool = False) -> None:
@@ -574,6 +611,16 @@ class LifecycleManager:
             self._state.updated_at = _now_iso()
             save_state(self._state, self.project_dir)
 
+    def clear_routing(self, node_name: str) -> None:
+        adapter = self._adapters.get(node_name)
+        if adapter is None:
+            raise ValueError(f"Node '{node_name}' not found in running circuit")
+        adapter.clear_routing()
+        if self._state and node_name in self._state.adapters:
+            self._state.adapters[node_name].routing_config = None
+            self._state.updated_at = _now_iso()
+            save_state(self._state, self.project_dir)
+
     def lock_routing(self, node_name: str) -> None:
         """Lock routing config to prevent changes. Bypasses adapter lock via direct assignment."""
         adapter = self._adapters.get(node_name)
@@ -739,10 +786,19 @@ class LifecycleManager:
         if config.deploy.provider != "local":
             return await self._apply_via_provider(config)
 
-        current_state = load_state(self.project_dir)
+        current_state = self._state if self._adapters else load_state(self.project_dir)
         desired_spec = config.to_circuit_spec()
 
-        actions = _compute_convergence_actions(config, desired_spec, current_state, self._circuit)
+        actions = _compute_convergence_actions(
+            config, desired_spec, current_state, self._circuit, self._adapters,
+        )
+
+        # Reject the entire plan before changing any split.
+        for action_type, data in actions:
+            if action_type in ("update_routing", "clear_routing"):
+                adapter = self._adapters.get(data["node_name"])
+                if adapter and adapter.routing and adapter.routing.locked:
+                    raise RuntimeError(f"Routing config for '{adapter.node.name}' is locked")
 
         for action_type, data in actions:
             if action_type == "boot":
@@ -785,9 +841,7 @@ class LifecycleManager:
                         adapter.set_telemetry_rules(node_tel.classes)
                     self._adapters[node.name] = adapter
 
-                    control = AdapterControlServer(adapter, security=config.security)
-                    await control.start()
-                    self._controls[node.name] = control
+                    await self._start_control(adapter, config.security)
 
                     self._state.adapters[node.name] = AdapterState(
                         node_name=node.name,
@@ -847,9 +901,7 @@ class LifecycleManager:
                     adapter.set_telemetry_rules(node_tel.classes)
                 self._adapters[node.name] = adapter
 
-                control = AdapterControlServer(adapter, security=config.security)
-                await control.start()
-                self._controls[node.name] = control
+                await self._start_control(adapter, config.security)
 
                 if self._state:
                     self._state.adapters[node.name] = AdapterState(
@@ -880,6 +932,7 @@ class LifecycleManager:
                     await self._process_mgr.stop(node_name)
                 if self._state:
                     self._state.adapters.pop(node_name, None)
+                    self._state.control_endpoints.pop(node_name, None)
                     if node_name in self._state.live_nodes:
                         self._state.live_nodes.remove(node_name)
                 logger.info(f"Removed node '{node_name}' from circuit")
@@ -935,6 +988,7 @@ class LifecycleManager:
             self._state.updated_at = _now_iso()
             save_state(self._state, self.project_dir)
 
+        _running[self.project_dir.resolve()] = self
         return self._state
 
     def _compute_collapse_level(self) -> CollapseLevel:
@@ -1045,6 +1099,7 @@ def _compute_convergence_actions(
     desired: CircuitSpec,
     current_state: CircuitState | None,
     current_circuit: CircuitSpec | None,
+    adapters: dict[str, Adapter] | None = None,
 ) -> list[tuple[str, dict]]:
     """Compute the actions needed to converge from current state to desired config.
 
@@ -1110,14 +1165,16 @@ def _compute_convergence_actions(
                 break
         actions.append(("add_edge", {"edge": edge_spec, "source": src, "target": tgt}))
 
-    # Same topology -- check routing changes
+    # Control writes can change live routing without changing the saved snapshot.
+    live = adapters or {}
     for node_name, desired_routing in config.routing.items():
         adapter_state = current_state.adapters.get(node_name)
         if adapter_state is None:
             continue
         current_routing = adapter_state.routing_config
         desired_dump = desired_routing.model_dump()
-        if current_routing != desired_dump:
+        adapter = live.get(node_name)
+        if current_routing != desired_dump or (adapter and adapter.routing != desired_routing):
             actions.append(("update_routing", {
                 "node_name": node_name,
                 "routing_config": desired_routing,
@@ -1128,6 +1185,7 @@ def _compute_convergence_actions(
         name for name, a in current_state.adapters.items()
         if a.routing_config is not None
     }
+    current_routed.update(name for name, adapter in live.items() if adapter.routing is not None)
     desired_routed = set(config.routing.keys())
     for node_name in current_routed - desired_routed:
         actions.append(("clear_routing", {"node_name": node_name}))

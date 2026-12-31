@@ -11,6 +11,7 @@ import hmac
 import json
 import logging
 import os
+from collections.abc import Awaitable, Callable
 from typing import Protocol
 
 from baton.adapter import Adapter
@@ -48,9 +49,12 @@ class AdapterControlServer:
         adapter: Adapter,
         security: SecurityConfig | None = None,
         authorizer: ControlAuthorizer | None = None,
+        owner_route: Callable[[str, str, dict], Awaitable[None]] | None = None,
     ):
         self._adapter = adapter
+        self._owner_route = owner_route
         self._server: asyncio.Server | None = None
+        self.tls_cert = ""
         self._security = security
         self._auth_required = False
         self._authorizer = authorizer
@@ -83,6 +87,7 @@ class AdapterControlServer:
                 import ssl
                 ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                 ssl_ctx.load_cert_chain(str(cert), str(key))
+                self.tls_cert = str(cert.resolve())
         self._server = await asyncio.start_server(
             self._handle, node.host, node.management_port,
             ssl=ssl_ctx,
@@ -169,6 +174,17 @@ class AdapterControlServer:
                 await writer.drain()
                 writer.close()
                 return
+            elif method == "POST" and self._owner_route and path in (
+                "/routing/set", "/routing/clear", "/routing/apply",
+            ):
+                try:
+                    await self._owner_route(self._adapter.node.name, path, json.loads(request_body))
+                    body = json.dumps({"ok": True})
+                except (ValueError, RuntimeError) as exc:
+                    status = 423 if isinstance(exc, RuntimeError) else 400
+                    self._write_response(writer, status, json.dumps({"error": str(exc)}))
+                    await writer.drain()
+                    return
             elif method == "POST" and path == "/routing":
                 status, body = self._handle_set_routing(request_body)
                 self._write_response(writer, status, body)
