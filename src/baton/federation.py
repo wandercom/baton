@@ -35,6 +35,14 @@ _MAX_HEADER_BYTES = 64 * 1024
 _MAX_BODY_BYTES = 8 * 1024 * 1024
 
 
+_TOKEN = rb"[!#$%&'*+.^_\x60|~0-9A-Za-z-]+"
+_QUOTED_STRING = rb'"(?:[\t !#-\[\]-~\x80-\xff]|\\[\t -~\x80-\xff])*"'
+_CHUNK_EXTENSION = re.compile(
+    rb"[ \t]*;[ \t]*" + _TOKEN
+    + rb"(?:[ \t]*=[ \t]*(?:" + _TOKEN + rb"|" + _QUOTED_STRING + rb"))?"
+)
+
+
 class _ResponseReader:
     """Bound framing overhead and finish buffered frames after a reset."""
 
@@ -53,13 +61,18 @@ class _ResponseReader:
         self.stream = buffered
         self.reset = True
 
-    async def line(self) -> bytes:
+    async def line(self, *, chunk: bool = False) -> bytes:
         try:
             line = await self.stream.readuntil(b"\r\n")
         except ConnectionResetError:
             self._recover_buffer()
             line = await self.stream.readuntil(b"\r\n")
-        self.remaining -= len(line)
+        # Bound each chunk line separately from the combined headers and trailers.
+        if chunk:
+            if len(line) > _MAX_HEADER_BYTES:
+                raise ValueError("HTTP chunk line too large")
+        else:
+            self.remaining -= len(line)
         if self.remaining < 0:
             raise ValueError("HTTP framing too large")
         return line
@@ -89,7 +102,7 @@ async def _read_headers(reader: _ResponseReader) -> dict[bytes, bytes]:
     headers = {}
     while (line := await reader.line()) != b"\r\n":
         name, value = line[:-2].split(b":", 1)
-        if not re.fullmatch(rb"[!#$%&'*+.^_\x60|~0-9A-Za-z-]+", name):
+        if not re.fullmatch(_TOKEN, name):
             raise ValueError("Invalid HTTP header name")
         if re.search(rb"[\x00-\x08\x0a-\x1f\x7f]", value):
             raise ValueError("Invalid HTTP header value")
@@ -103,11 +116,17 @@ async def _read_headers(reader: _ResponseReader) -> dict[bytes, bytes]:
 async def _read_chunked_body(reader: _ResponseReader) -> bytes:
     body = bytearray()
     while True:
-        line = await reader.line()
-        size = line[:-2].split(b";", 1)[0].rstrip(b" \t")
-        if not re.fullmatch(rb"[0-9a-fA-F]+", size):
+        line = await reader.line(chunk=True)
+        size = re.match(rb"[0-9a-fA-F]+", line)
+        if not size:
             raise ValueError("Invalid HTTP chunk size")
-        length = int(size, 16)
+        pos = size.end()
+        while pos < len(line) - 2:
+            extension = _CHUNK_EXTENSION.match(line, pos)
+            if not extension:
+                raise ValueError("Invalid HTTP chunk extension")
+            pos = extension.end()
+        length = int(size.group(), 16)
         if length == 0:
             await _read_headers(reader)
             return bytes(body)
@@ -116,6 +135,10 @@ async def _read_chunked_body(reader: _ResponseReader) -> bytes:
         body.extend(await reader.readexactly(length))
         if await reader.readexactly(2) != b"\r\n":
             raise ValueError("Missing HTTP chunk terminator")
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {value}")
 
 
 async def _read_response(stream: asyncio.StreamReader) -> dict:
@@ -138,7 +161,7 @@ async def _read_response(stream: asyncio.StreamReader) -> dict:
     else:
         body = await reader.read_to_close()
 
-    data = json.loads(body)
+    data = json.loads(body, parse_constant=_reject_json_constant)
     if not isinstance(data, dict):
         raise ValueError("Expected a JSON object")
     return data

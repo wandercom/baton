@@ -96,9 +96,9 @@ async def _nodes(names):
 
 
 class _Rounds:
-    def __init__(self, monkeypatch, names="a"):
+    def __init__(self, monkeypatch, names="a", scheme=""):
         identity = ClusterIdentity(name="local", api_endpoint="local:9000")
-        peers = [ClusterIdentity(name=name, api_endpoint=f"{name}:9000") for name in names]
+        peers = [ClusterIdentity(name=name, api_endpoint=f"{scheme}{name}:9000") for name in names]
         config = FederationConfig(
             enabled=True,
             identity=identity,
@@ -480,5 +480,52 @@ def test_reply_limits(monkeypatch):
         await rounds.step([(_response('{"ok": true} '),)], "0")
         await rounds.step([(CHUNKED[:-5] + b"1\r\n \r\n0\r\n\r\n",)], "0")
         await rounds.step([(CLOSE, b'{"ok": true}', b" ")], "0")
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(("latency", "expected"), [("NaN", "0"), ("1.5", "1")])
+def test_split_ack_latency(monkeypatch, latency, expected):
+    async def check():
+        rounds = _Rounds(monkeypatch, scheme="http://")
+        await rounds.outage()
+        reply = _response('{"ok": true, "latency": ' + latency + '}')
+        await rounds.step([(PREFIX, reply[len(PREFIX):])], expected, REFUSED)
+        assert rounds.manager._consecutive_failures["a"] == (3 if expected == "0" else 0)
+        assert rounds.pulls == ([] if expected == "0" else [None])
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(("extension", "expected"), [
+    (b';relay="open', "0"),
+    (b';relay="open;closed";flag', "1"),
+])
+def test_chunk_extension(monkeypatch, extension, expected):
+    async def check():
+        rounds = _Rounds(monkeypatch)
+        await rounds.outage()
+        reply = CHUNKED.replace(b"c\r\n", b"c" + extension + b"\r\n")
+        await rounds.step([(reply,)], expected)
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(("count", "width"), [(1200, 3), (1200, 4), (2000, None)])
+def test_small_state_chunks(monkeypatch, count, width):
+    async def check():
+        rounds = _Rounds(monkeypatch)
+        await rounds.outage()
+        names = [f"node-{i:04d}" for i in range(count)]
+        _, body = await _nodes(names)
+        if width is None:
+            parts = (s.encode() for s in json.JSONEncoder().iterencode(json.loads(body)))
+        else:
+            parts = (body[i:i + width] for i in range(0, len(body), width))
+        chunks = b"".join(
+            f"{len(part):x}\r\n".encode() + part + b"\r\n" for part in parts if part
+        )
+        state = await rounds.step([OK], "1", (CHUNK_HEADER, chunks, b"0\r\n\r\n"))
+        _check_nodes(state, names)
 
     asyncio.run(check())
