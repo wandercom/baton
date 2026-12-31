@@ -7,7 +7,10 @@ fingerprints in log output.
 
 from __future__ import annotations
 
+import codecs
+import io
 import json
+import os
 import re
 import time
 from collections.abc import Iterator
@@ -145,40 +148,87 @@ class ServiceLogCollector:
     ) -> Iterator[dict]:
         """Yield recent records, then wait for and yield newly appended records."""
         path = Path(project_dir) / BATON_DIR / LOGS_FILE
-        while not path.exists():
+        try:
+            snapshot = path.stat()
+        except FileNotFoundError:
+            snapshot = None
+
+        def records() -> Iterator[dict]:
+            for line in _follow_lines(path, snapshot, last_n, poll_interval):
+                line = line.strip()
+                if not line:
+                    continue
+                record = json.loads(line)
+                if _matches_filters(record, node=node, severity=severity):
+                    yield record
+
+        return records()
+
+
+def _follow_lines(
+    path: Path,
+    snapshot: os.stat_result | None,
+    last_n: int | None,
+    poll_interval: float,
+) -> Iterator[str]:
+    """Limit complete saved lines, then stream all lines completed later."""
+    while True:
+        try:
+            log_file = open(path)
+            break
+        except FileNotFoundError:
+            snapshot = None
             time.sleep(poll_interval)
 
-        with open(path) as log_file:
-            history: list[str] = []
-            while True:
-                offset = log_file.tell()
-                line = log_file.readline()
-                if not line:
-                    break
-                if not line.endswith("\n"):
-                    log_file.seek(offset)
-                    break
-                history.append(line)
+    with log_file:
+        remaining = 0
+        if snapshot is not None:
+            current = os.fstat(log_file.fileno())
+            if os.path.samestat(snapshot, current) and current.st_size >= snapshot.st_size:
+                remaining = snapshot.st_size
 
-            if last_n is not None:
-                history = history[-last_n:]
-            for line in history:
-                if not line.strip():
-                    continue
-                record = json.loads(line)
-                if _matches_filters(record, node=node, severity=severity):
-                    yield record
+        # Read byte counts against the snapshot, but keep the text stream's
+        # encoding and decoder state across the boundary and temporary EOFs.
+        decoder = codecs.getincrementaldecoder(log_file.encoding)(log_file.errors)
+        pending: list[str] = []
+        ended_cr = False
 
-            while True:
-                offset = log_file.tell()
-                line = log_file.readline()
-                if not line or not line.endswith("\n"):
-                    log_file.seek(offset)
-                    time.sleep(poll_interval)
-                    continue
+        def complete_lines(data: bytes) -> list[str]:
+            nonlocal ended_cr
+            text = decoder.decode(data)
+            if not text:
+                return []
+            # A bare CR completes a line immediately. A later LF belongs to it.
+            if ended_cr:
+                text = text.removeprefix("\n")
+            ended_cr = text.endswith("\r")
+            lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            pending.append(lines[0])
+            if len(lines) == 1:
+                return []
+            lines[0] = "".join(pending)
+            pending.clear()
+            pending.append(lines.pop())
+            return lines
 
-                if not line.strip():
-                    continue
-                record = json.loads(line)
-                if _matches_filters(record, node=node, severity=severity):
-                    yield record
+        history: list[str] = []
+        while remaining:
+            data = log_file.buffer.read1(min(remaining, io.DEFAULT_BUFFER_SIZE))
+            if not data:
+                break
+            remaining -= len(data)
+            lines = complete_lines(data)
+            if last_n != 0:
+                history.extend(lines)
+
+        if last_n:
+            history = history[-last_n:]
+        yield from history
+        history.clear()
+
+        while True:
+            data = log_file.buffer.read1(io.DEFAULT_BUFFER_SIZE)
+            if data:
+                yield from complete_lines(data)
+            else:
+                time.sleep(poll_interval)
