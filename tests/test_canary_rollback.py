@@ -236,9 +236,49 @@ def test_canary_only_contract(project_dir):
         targets=[RoutingTarget(name="canary", port=39501, weight=100)],
     )
     rollout = Rollout(project_dir, config)
+    before = config.model_copy(deep=True)
+    saved = load_state(project_dir)
     rollout.controller._rollback()
     assert rollout.controller.outcome == "rolled_back"
     assert not rollout.controller.is_running
+    assert rollout.adapter.routing == before
+    assert load_state(project_dir) == saved
+    assert rollout.events() == []
+
+
+@pytest.mark.parametrize("port", [39500, 39501])
+def test_promotion_removes_endpoint_alias(project_dir, port):
+    alias = RoutingTarget(name="alias", port=port, weight=0)
+    rollout = Rollout(project_dir, _route(extra=alias))
+    _samples(rollout.adapter, [100] * 20)
+    rollout.controller._evaluate()
+    rollout.check(_route(weight=25), [EventType.CANARY_PROMOTE])
+    _samples(rollout.adapter, [600] * 20)
+    rollout.rollback("stable", promoted=True)
+
+
+@pytest.mark.parametrize("change", [{"host": "replacement.test"}, {"port": 39503}])
+def test_canary_only_replacement(project_dir, change):
+    rollout = Rollout(project_dir, _route())
+    config = RoutingConfig(
+        strategy=RoutingStrategy.CANARY,
+        targets=[RoutingTarget(name="canary", port=39501, weight=100).model_copy(update=change)],
+    )
+    rollout.manager.set_routing("api", config)
+    _samples(rollout.adapter, [600] * 20)
+    rollout.controller._evaluate()
+    rollout.check(config, [EventType.FAILURE_DETECTED], running=False)
+
+
+def test_rollback_propagates_save_failure(project_dir):
+    rollout = Rollout(project_dir, _route())
+    _samples(rollout.adapter, [600] * 20)
+    with patch("baton.lifecycle.save_state", side_effect=OSError("save failed")):
+        with pytest.raises(OSError, match="save failed"):
+            rollout.controller._evaluate()
+    assert not rollout.controller.is_running
+    assert rollout.controller.outcome == ""
+    assert rollout.events() == [EventType.FAILURE_DETECTED]
 
 
 def _timers(controller, action):

@@ -80,7 +80,7 @@ def _unique_target(
 
 def _rollout_endpoints(
     routing: RoutingConfig | None,
-) -> tuple[tuple[str, int], tuple[str, int]] | None:
+) -> tuple[tuple[str, int] | None, tuple[str, int]] | None:
     """Identify the original pair independently of weights and target order."""
     if routing is None or routing.strategy != RoutingStrategy.CANARY:
         return None
@@ -90,13 +90,12 @@ def _rollout_endpoints(
     stable = targets.get("stable")
     if stable is None and len(targets) == 1:
         stable = next(iter(targets.values()))
-    if stable is None or canary is None:
+    if canary is None:
         return None
 
-    stable_addr = (stable.host, stable.port)
+    # Promotion may remove aliases. Check endpoint uniqueness at rollback.
+    stable_addr = (stable.host, stable.port) if stable is not None else None
     canary_addr = (canary.host, canary.port)
-    if _unique_target(routing, stable_addr) is None or _unique_target(routing, canary_addr) is None:
-        return None
     return stable_addr, canary_addr
 
 
@@ -308,18 +307,23 @@ class CanaryController:
         if routing is None or routing.locked or routing.strategy != RoutingStrategy.CANARY:
             return
 
-        if len(routing.targets) == 1 and routing.targets[0].name == "canary":
+        if self._endpoints is None:
+            return
+        stable_addr, canary_addr = self._endpoints
+        canary = _unique_target(routing, canary_addr)
+        if canary is None or canary.name != "canary":
+            return
+
+        if len(routing.targets) == 1:
             # Preserve the canary-only contract without recording a routing change.
             logger.error(f"[{self._node_name}] No stable target found for rollback")
             self._outcome = "rolled_back"
             return
 
-        if self._endpoints is None:
+        if stable_addr is None or stable_addr == canary_addr:
             return
-        stable_addr, canary_addr = self._endpoints
         stable = _unique_target(routing, stable_addr)
-        canary = _unique_target(routing, canary_addr)
-        if stable is None or canary is None or canary.name != "canary":
+        if stable is None:
             return
 
         config = RoutingConfig(
@@ -329,11 +333,8 @@ class CanaryController:
                 canary.model_copy(update={"weight": 0}),
             ],
         )
-        try:
-            self._lifecycle.set_routing(self._node_name, config)
-        except (RuntimeError, ValueError, OSError):
-            logger.exception(f"[{self._node_name}] Failed to roll back canary routing")
-            return
+        # The writer updates live routing before saving. Surface any save failure.
+        self._lifecycle.set_routing(self._node_name, config)
 
         logger.info(f"[{self._node_name}] Canary rolled back to 100% stable")
         self._outcome = "rolled_back"
